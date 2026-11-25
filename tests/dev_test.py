@@ -97,7 +97,7 @@ def main():
     site = os.path.join(work, "site.yaml")
     with open(site, "w") as f:
         f.write(f"root: {work}/root\nmax_steps: 3\nmax_build_jobs: 4\nmin_free_gb: 1\nccache_dir: {work}/ccache\n"
-                f"port_base: 31000\ntrees:\n  toy: {{repo: {toy}, toolchain: system, targets: [all], submodules: false}}\n")
+                f"port_base: 31000\ncluster_ram_dir: {work}/clusters-ram\ntrees:\n  toy: {{repo: {toy}, toolchain: system, targets: [all], submodules: false}}\n")
     ENV = dict(os.environ, CQ_SITE=site)
     broker = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
                               stdout=open(os.path.join(work, "broker.log"), "w"), stderr=subprocess.STDOUT)

@@ -52,7 +52,12 @@ class Broker:
         # vstart cluster directories: every user creates its own subdirectory (sticky, like /tmp)
         for d in (site["cluster_ram_dir"], site.cluster_disk_dir):
             os.makedirs(d, exist_ok=True)
-            os.chmod(d, 0o1777)
+            if os.stat(d).st_mode & 0o7777 != 0o1777:
+                try:
+                    os.chmod(d, 0o1777)
+                except PermissionError:
+                    print(f"cq-broker: {d} is not mode 1777 and not ours to change; other users can't start "
+                          "clusters there", file=sys.stderr)
         if self.root_mode:
             try:
                 os.chown(site.shared_builds_dir(), -1, grp.getgrnam(site["group"]).gr_gid)
