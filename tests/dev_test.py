@@ -177,6 +177,8 @@ tests:
         r = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "plans"], capture_output=True,
                                       text=True, env=ENV).stdout)
         check(len(r["plans"]) == 3, "rename keeps the chat's plans")
+        wt = sh(f"git -C {toy} worktree list")
+        check(wt.count("\n") == 1, "builds never register worktrees in the source repo")
     finally:
         broker.terminate()
         broker.wait(30)

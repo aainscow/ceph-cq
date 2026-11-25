@@ -100,9 +100,15 @@ def do_build(st):
     bdir = os.path.join(src, "build")
     if not os.path.exists(os.path.join(src, ".git")):
         os.makedirs(top, exist_ok=True)
+        # worktrees are registered in cq's own bare repo, never in the source repo (someone's working repo):
+        # the bare repo borrows the source's objects through git alternates, so it costs no copy
+        mirror = s["mirror"]
+        err = ensure_mirror(st, mirror, tree["repo"])
+        if err:
+            return {"status": "error", "summary": err, "failure": st.tail()}
         # a worktree directory deleted by hand (or by another user's cleanup) stays registered until pruned
-        st.run(["git", "-c", "safe.directory=*", "-C", tree["repo"], "worktree", "prune"], cwd=top)
-        rc, _ = st.run(["git", "-c", "safe.directory=*", "-C", tree["repo"], "worktree", "add", "--detach", src,
+        st.run(["git", "-c", "safe.directory=*", "-C", mirror, "worktree", "prune"], cwd=top)
+        rc, _ = st.run(["git", "-c", "safe.directory=*", "-C", mirror, "worktree", "add", "--detach", src,
                         s["sha"]], cwd=top)
         if rc:
             return {"status": "error", "summary": "git worktree add failed", "failure": st.tail()}
@@ -113,6 +119,32 @@ def do_build(st):
     r = ninja(st, bdir, src, tree)
     r["path"] = bdir
     return r
+
+
+def ensure_mirror(st, mirror, source):
+    """A bare repo at `mirror` whose objects come from `source` (alternates). Returns an error string or None."""
+    r = subprocess.run(["git", "-c", "safe.directory=*", "-C", source, "rev-parse", "--git-common-dir"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        return f"source repo {source} unreadable: {r.stderr.strip()[:200]}"
+    objects = os.path.join(os.path.abspath(os.path.join(source, r.stdout.strip())), "objects")
+    if not os.path.isdir(mirror):
+        os.makedirs(os.path.dirname(mirror), exist_ok=True)
+        rc, _ = st.run(["git", "init", "-q", "--bare", mirror], cwd=os.path.dirname(mirror))
+        if rc:
+            return "git init of cq's bare repo failed"
+    alt = os.path.join(mirror, "objects", "info", "alternates")
+    os.makedirs(os.path.dirname(alt), exist_ok=True)
+    have = open(alt).read().split() if os.path.exists(alt) else []
+    if objects not in have:
+        with open(alt, "a") as f:
+            f.write(objects + "\n")
+        # the source's own alternates (if any) must be reachable too
+        src_alt = os.path.join(objects, "info", "alternates")
+        if os.path.exists(src_alt):
+            with open(alt, "a") as f:
+                f.write(open(src_alt).read())
+    return None
 
 
 def configure(st, bdir, src, tree, env):

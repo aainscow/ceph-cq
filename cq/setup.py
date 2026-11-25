@@ -124,6 +124,15 @@ def setup(a):
         if not is_root:
             sys.exit("cq setup --install-service must run as root (sudo)")
         pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        # the broker runs as root: its code must not be writable by anyone else, or any user who can edit it
+        # gets root (2026-11-25: the first install ran from a user's checkout)
+        for dp, dns, fns in os.walk(pkg):
+            dns[:] = [d for d in dns if d not in (".git", "__pycache__")]
+            for p in [dp] + [os.path.join(dp, f) for f in fns]:
+                st = os.stat(p)
+                if st.st_uid != 0 or st.st_mode & 0o022:
+                    sys.exit(f"refusing to install: {p} is owned by uid {st.st_uid} or group/world-writable. "
+                             "Install from a root-owned copy, e.g. sudo git clone <repo> /opt/ceph-cq")
         unit = UNIT.format(site=site.path, pkg=pkg, python=sys.executable)
         with open("/etc/systemd/system/cq-broker.service", "w") as f:
             f.write(unit)

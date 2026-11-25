@@ -556,8 +556,10 @@ class Broker:
         self.mkdir_for(ldir, b["uid"], shared=bool(b["shared"]))
         if top:
             self.mkdir_for(os.path.dirname(top), b["uid"], shared=bool(b["shared"]))
+            self.mkdir_for(os.path.dirname(self.mirror_path(b)), b["uid"], shared=bool(b["shared"]))
         cc = self.site.ccache_dir(tree["toolchain"])
         step = {"kind": "build", "tree": b["tree"], "tree_cfg": tree, "sha": b["sha"], "build_path": top,
+                "mirror": self.mirror_path(b),
                 "ccache_dir": cc, "jobs": self.site["max_build_jobs"], "timeout": 4 * 3600}
         sp = os.path.join(ldir, "step.json")
         for f in ("step.log", "result.json"):
@@ -572,6 +574,11 @@ class Broker:
         self.spawn(b["uid"], sp, ("b", b["id"]), "build", None, [], shared=bool(b["shared"]))
         self.db.event("build", f"building {b['name']} ({b['tree']} {b['sha'][:11]})", uid=b["uid"], plan_id=b["plan_id"])
         return True
+
+    def mirror_path(self, b):
+        """cq's bare repo for a tree (worktrees are registered there, not in the user's source repo)."""
+        base = os.path.join(self.site.root, "shared") if b["shared"] else self.site.user_dir(b["uid"])
+        return os.path.join(base, "repos", f"{b['tree']}.git")
 
     def build_log_dir(self, b):
         return os.path.join(self.site.runs_dir(b["uid"]), f"plan-{b['plan_id']}", f"build-{b['name']}")
@@ -743,7 +750,7 @@ class Broker:
                 continue
             seen.add(top)
             out.append({"kind": "build", "id": b["id"], "path": top, "owner": f"{b['cname']}", "tree": b["tree"],
-                        "sha": b["sha"], "repo": tree.get("repo")})
+                        "sha": b["sha"], "repo": self.mirror_path(b)})
         return out
 
     def cleanable_logs(self, req):
