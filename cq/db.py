@@ -47,6 +47,11 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        # columns added after the first release
+        for table, col, decl in (("attempts", "unit", "TEXT"), ("builds", "unit", "TEXT")):
+            cols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     def q(self, sql, *args):
         with self.lock:

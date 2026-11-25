@@ -1,5 +1,6 @@
 """cq: the client. Talks to cq-broker over its Unix socket; reads logs directly, with the caller's permissions."""
 import argparse
+import glob
 import json
 import os
 import re
@@ -194,6 +195,104 @@ def cmd_grep(site, a):
     sys.stdout.write(r.stdout[: 2 << 20])
 
 
+def cmd_diff(site, a):
+    """This test against its base run (default) or another attempt: test ids that failed/skipped only on one
+    side, and error/lint lines (line numbers stripped) only on one side."""
+    p = call(site, "plan", name=name_of(a), plan=a.plan)["plan"]
+    t = next((x for x in p["tests"] if x["name"] == a.test), None)
+    if not t or not t["attempts"]:
+        die(f"{a.test}: no attempts")
+    A = t["attempts"][-1]
+    if a.with_ and a.with_.isdigit():
+        B = next((x for x in t["attempts"] if x["n"] == int(a.with_)), None)
+        label = f"attempt #{a.with_}"
+    else:
+        bt = next((x for x in p["tests"] if x["base_of"] and x["name"].startswith(a.test + "@")), None)
+        if not bt or not bt["attempts"]:
+            die(f"{a.test} has no base run (compare_with), and no --with N")
+        B, label = bt["attempts"][-1], bt["name"]
+    if not B:
+        die("nothing to compare with")
+    print(f"A: {a.test} #{A['n']} {A['status']} on {(A.get('sha') or '')[:11]}: {A.get('summary')}")
+    print(f"B: {label} #{B['n']} {B['status']} on {(B.get('sha') or '')[:11]}: {B.get('summary')}")
+    for key in ("failed_names", "skipped_names"):
+        sa, sb = set(A["counts"].get(key) or []), set(B["counts"].get(key) or [])
+        if sa or sb:
+            print(f"\n{key}: only in A {sorted(sa - sb) or '-'}; only in B {sorted(sb - sa) or '-'}; both {len(sa & sb)}")
+    la, lb = error_lines(A), error_lines(B)
+    if la or lb:
+        oa, ob = sorted(la - lb), sorted(lb - la)
+        print(f"\nerror/lint lines (line numbers stripped): A {len(la)}, B {len(lb)}, only in A {len(oa)}, only in B {len(ob)}")
+        for l in oa[:a.max]:
+            print(f"  A+ {l[:200]}")
+        for l in ob[:a.max]:
+            print(f"  B+ {l[:200]}")
+
+
+ERR = re.compile(r"^(\S+\.(?:py|cc|h|c|sh|cpp)):\d+(?::\d+)?:\s*(.*\S)|(FAILED ceph_assert.*)|(error: .*)")
+
+
+def error_lines(att):
+    if not att.get("dir") or att.get("logs_deleted"):
+        return set()
+    out = set()
+    for f in ("step.log",):
+        try:
+            with open(os.path.join(att["dir"], f), errors="replace") as fh:
+                for l in fh:
+                    m = ERR.search(l)
+                    if m:
+                        out.add(f"{m.group(1)}: {m.group(2)}" if m.group(1) else (m.group(3) or m.group(4)).strip())
+        except OSError:
+            pass
+    return out
+
+
+def cmd_env(site, a):
+    p = call(site, "plan", name=name_of(a), plan=a.plan)["plan"]
+    b = next((x for x in p["builds"] if x["name"] == a.build), None)
+    if not b or not b.get("path"):
+        die(f"no ready build {a.build!r}")
+    bd = b["path"]
+    src = os.path.dirname(bd.rstrip("/"))
+    print(f"build {b['name']}: tree {b['tree']}, {b['sha'][:11]} ({b.get('ref')}), {bd}")
+    try:
+        cache = open(os.path.join(bd, "CMakeCache.txt"), errors="replace").read()
+        for k in ("CMAKE_CXX_COMPILER", "CMAKE_BUILD_TYPE", "WITH_CCACHE", "ENABLE_GIT_VERSION", "WITH_RBD_RWL",
+                  "WITH_RBD_SSD_CACHE", "WITH_CRIMSON", "WITH_ASAN", "WITH_RADOSGW", "WITH_MGR_DASHBOARD_FRONTEND"):
+            m = re.search(rf"^{k}:\w+=(.*)$", cache, re.M)
+            print(f"  {k:<28} {m.group(1) if m else '(unset)'}")
+        m = None
+        for f in glob.glob(os.path.join(bd, "CMakeFiles/*/CMakeCXXCompiler.cmake")):
+            m = re.search(r'set\(CMAKE_CXX_COMPILER_VERSION "([^"]+)"', open(f).read()) or m
+        print(f"  {'compiler version':<28} {m.group(1) if m else '?'}")
+    except OSError as e:
+        print(f"  (no CMakeCache: {e})")
+    r = subprocess.run([os.path.join(bd, "bin/ceph-dencoder"), "version"], capture_output=True, text=True,
+                       env=dict(os.environ, LD_LIBRARY_PATH=os.path.join(bd, "lib")))
+    v = r.stdout.strip()
+    print(f"  {'version string':<28} {v or '?'}" + ("   <- not a release version (no git tags?): version-gated tests "
+                                                    "(readable.sh, ok-to-upgrade.sh) behave by sha" if v and not re.match(r"\d+\.\d+", v) else ""))
+
+
+def cmd_exec(site, a):
+    d, _ = attempt_dir(site, a)
+    try:
+        c = json.load(open(os.path.join(d, "cluster.json")))
+    except OSError:
+        die(f"{a.test}: no kept cluster (vstart with keep_on_fail, and only after a failure, until it is released)")
+    from .executor import ceph_env
+    env = dict(os.environ, **ceph_env(c["build_dir"], {"CEPH_CONF": c["conf"]}))
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+    sys.exit(subprocess.run(cmd, cwd=c["build_dir"], env=env).returncode)
+
+
+def cmd_release_cluster(site, a):
+    d, _ = attempt_dir(site, a)
+    open(os.path.join(d, "release"), "w").close()
+    print("released: the cluster stops within a few seconds")
+
+
 def cmd_hold(site, a):
     days = parse_days(a.for_)
     r = call(site, "hold", name=name_of(a), plan=a.plan, target=a.target, attempt=a.attempt, what=a.what, days=days,
@@ -314,6 +413,23 @@ def main(argv=None):
     x.add_argument("--files", help="glob, e.g. 'osd.*.log'")
     x.add_argument("-C", "--context", type=int)
     x.add_argument("--max", type=int, default=200)
+    x = p("diff", cmd_diff, "a test against its base run, or another attempt (--with N)")
+    x.add_argument("plan")
+    x.add_argument("test")
+    x.add_argument("--with", dest="with_")
+    x.add_argument("--max", type=int, default=40)
+    x = p("env", cmd_env, "a build's compiler, cmake flags and version string")
+    x.add_argument("plan")
+    x.add_argument("build")
+    x = p("exec", cmd_exec, "run a command against a failed test's kept cluster (vstart keep_on_fail)")
+    x.add_argument("plan")
+    x.add_argument("test")
+    x.add_argument("--attempt", type=int)
+    x.add_argument("cmd", nargs=argparse.REMAINDER)
+    x = p("release-cluster", cmd_release_cluster, "stop a kept cluster now")
+    x.add_argument("plan")
+    x.add_argument("test")
+    x.add_argument("--attempt", type=int)
     x = p("hold", cmd_hold, "keep logs (or a build) from cleanup for a while")
     x.add_argument("plan")
     x.add_argument("target", nargs="?", help="a test (default: the whole plan) or, with --build, a build")

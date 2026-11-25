@@ -13,7 +13,7 @@ KINDS = {
     "gtest": {"required": ["binary"], "optional": ["filter", "args", "repeat", "env"]},
     "standalone": {"required": ["script"], "optional": ["function", "functions", "script_from", "env"]},
     "vstart": {"required": ["workloads"], "optional": ["mons", "osds", "mgrs", "mdss", "disk", "pools", "commands",
-                                                       "options", "retries", "env"]},
+                                                       "options", "retries", "env", "keep_on_fail"]},
 }
 WORKLOADS = {"gtest": ["binary"], "io_sequence": [], "shell": ["cmd"]}
 COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority"]

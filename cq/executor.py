@@ -421,8 +421,24 @@ def do_vstart(st):
             r["log_to"] = rows[j + 1]["log_from"] if j + 1 < len(rows) else end_mark
         st.run(" ".join(ceph) + " health detail; " + " ".join(ceph) + " crash ls", cwd=bdir, env=env, shell=True,
                timeout=120)
-    stop_cluster(st, D)
     ok = up and rows and all(r["ok"] for r in rows)
+    keep = parse_minutes(t.get("keep_on_fail"))
+    if up and not ok and keep:
+        # leave the failed cluster up for the agent: `cq exec <plan> <test> -- ceph pg dump`, then
+        # `cq release-cluster` (or the time runs out)
+        until = time.time() + keep * 60
+        with open(os.path.join(st.dir, "cluster.json"), "w") as f:
+            json.dump({"conf": conf, "dir": D, "build_dir": bdir, "port_base": s["port_base"], "until": until}, f)
+        st.say(f"failed: cluster kept until {time.strftime('%H:%M', time.gmtime(until))} UTC for debugging "
+               "(cq exec / cq release-cluster)")
+        while time.time() < until and not os.path.exists(os.path.join(st.dir, "release")):
+            time.sleep(5)
+        st.say("releasing the kept cluster")
+        try:
+            os.remove(os.path.join(st.dir, "cluster.json"))
+        except OSError:
+            pass
+    stop_cluster(st, D)
     out = os.path.join(D, "out")
     if not ok and os.path.isdir(out):
         with tarfile.open(os.path.join(st.dir, "out-logs.tgz"), "w:gz") as tf:
@@ -446,6 +462,15 @@ def do_vstart(st):
             st.text()[r["log_from"]:r.get("log_to")].splitlines()[-30:])
     return {"status": "passed" if ok else ("timeout" if any(r["timeout"] and not r["ok"] for r in rows) else "failed"),
             "summary": summ, "counts": counts, "failure": fail}
+
+
+def parse_minutes(v):
+    if not v:
+        return 0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mh]?)", str(v))
+    if not m:
+        return 0
+    return min(float(m.group(1)) * (60 if m.group(2) == "h" else 1), 240)
 
 
 def stop_cluster(st, D):

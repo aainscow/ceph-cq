@@ -73,11 +73,41 @@ class Broker:
         self.port_blocks = {}      # block index -> holder key
         self.lock = threading.RLock()
         self.stop = False
-        # attempts left 'running' by a previous broker: their processes are gone (graceful restart waits for
-        # them; a crash does not), so put them back in the queue
-        for a in self.db.q("SELECT id, test_id FROM attempts WHERE status IN ('running','starting')"):
-            self.db.x("UPDATE attempts SET status='queued', started=NULL WHERE id=?", a["id"])
-        self.db.x("UPDATE builds SET status='pending' WHERE status='building'")
+        self.readopt()
+
+    def readopt(self):
+        """Steps a previous broker started. In root mode each runs in its own systemd unit, which outlives the
+        broker: still active -> watch it again (with its port leases); finished -> reap its result.json; gone
+        without a result -> queue it again. (A restart or a crash never runs a step twice, and a deploy never
+        waits for an hours-long build.)"""
+        rows = [("a", r) for r in self.db.q("SELECT * FROM attempts WHERE status IN ('running','starting')")] + \
+               [("b", r) for r in self.db.q("SELECT * FROM builds WHERE status='building'")]
+        for kind, r in rows:
+            key = (kind, r["id"])
+            d = r["dir"] if kind == "a" else self.build_log_dir(r)
+            active = bool(r.get("unit")) and unit_active(r["unit"])
+            if active:
+                ports = jload(r.get("ports"), {}) if kind == "a" else {}
+                block = ports.get("base")
+                if block is not None:
+                    self.port_blocks[(block - self.site["port_base"]) // self.site["port_block"]] = key
+                for p in ports.get("locked") or []:
+                    self.locked_ports[p] = key
+                test_kind = None
+                if kind == "a":
+                    test_kind = self.db.one("SELECT kind FROM tests WHERE id=?", r["test_id"])["kind"]
+                self.running[key] = {"proc": None, "unit": r["unit"], "kind": "test" if kind == "a" else "build",
+                                     "uid": r["uid"], "ports": block, "locks": ports.get("locked") or [], "alone": False,
+                                     "dir": d, "started": r.get("started") or now(), "test_kind": test_kind}
+                print(f"cq-broker: re-adopted {r['unit']}", flush=True)
+            elif d and read_json(os.path.join(d, "result.json")):
+                self.running[key] = {"proc": None, "unit": None, "kind": "test" if kind == "a" else "build",
+                                     "uid": r["uid"], "ports": None, "locks": [], "alone": False, "dir": d,
+                                     "started": r.get("started") or now(), "done": True}
+            elif kind == "a":
+                self.db.x("UPDATE attempts SET status='queued', started=NULL WHERE id=?", r["id"])
+            else:
+                self.db.x("UPDATE builds SET status='pending' WHERE id=?", r["id"])
 
     # ------------------------------------------------------------------ identity
     def client(self, uid, name, create=False):
@@ -392,7 +422,10 @@ class Broker:
         r = self.running.get(key)
         if r:
             r["cancelled"] = True
-            terminate(r["proc"])
+            if r.get("unit"):
+                subprocess.run(["systemctl", "stop", "--no-block", r["unit"] + ".service"], capture_output=True)
+            if r["proc"] is not None:
+                terminate(r["proc"])
         else:
             self.db.x("UPDATE attempts SET status='cancelled', ended=? WHERE id=? AND status='queued'", now(), aid)
             a = self.db.one("SELECT test_id FROM attempts WHERE id=?", aid)
@@ -514,6 +547,7 @@ class Broker:
 
     def spawn(self, uid, step_path, key, kind, ports, locks, alone=False, shared=False):
         u, g, name = self.user_ids(uid)
+        unit = None
         cmd = [sys.executable, EXECUTOR, step_path]
         if self.root_mode and u != 0:
             if shared:
@@ -521,14 +555,17 @@ class Broker:
                     g = grp.getgrnam(self.site["group"]).gr_gid
                 except KeyError:
                     pass
+            unit = f"cq-{kind}-{key[1]}-{int(now())}"
             cmd = ["systemd-run", "--quiet", "--wait", "--collect", "--pipe", f"--uid={u}", f"--gid={g}",
-                   f"--slice=cq-{name}.slice", f"--unit=cq-{kind}-{key[1]}-{int(now())}",
+                   f"--slice=cq-{name}.slice", f"--unit={unit}",
                    "--property=KillMode=control-group", "--setenv=CCACHE_UMASK=000", *cmd]
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
         for p in locks:
             self.locked_ports[p] = key
-        self.running[key] = {"proc": proc, "kind": kind, "uid": uid, "ports": ports, "locks": locks,
+        if unit:
+            self.db.x(f"UPDATE {'attempts' if key[0] == 'a' else 'builds'} SET unit=? WHERE id=?", unit, key[1])
+        self.running[key] = {"proc": proc, "kind": kind, "uid": uid, "ports": ports, "locks": locks, "unit": unit,
                              "alone": alone, "dir": os.path.dirname(step_path), "started": now()}
         return proc
 
@@ -630,7 +667,12 @@ class Broker:
 
     def reap(self):
         for key, r in list(self.running.items()):
-            if r["proc"].poll() is None:
+            if r.get("done"):
+                pass
+            elif r["proc"] is not None:
+                if r["proc"].poll() is None:
+                    continue
+            elif unit_active(r["unit"]):
                 continue
             del self.running[key]
             self.free_key(key)
@@ -639,10 +681,63 @@ class Broker:
                 "summary": "cancelled" if r.get("cancelled") else f"executor exited {r['proc'].returncode} without a result"}
             if r.get("cancelled"):
                 res["status"] = "cancelled"
+            if key[0] == "a":
+                self.attribute_cores(r, res)
             if key[0] == "b":
                 self.finish_build(key[1], res)
             else:
                 self.finish_attempt(key[1], res)
+
+    def attribute_cores(self, r, res):
+        """Cores this step produced. Root mode: the journal names the crashing process's unit, and each step has
+        its own transient unit, so a core from another job (or from a person's manual work) is never blamed on
+        this test. Dev mode: same uid, inside the step's time window and directories ('probable')."""
+        try:
+            out = subprocess.run(["journalctl", "-o", "json", "--since", f"@{int(r['started']) - 1}",
+                                  "MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1"], capture_output=True, text=True,
+                                 timeout=60).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        cores = []
+        for line in out.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            unit = e.get("COREDUMP_UNIT", "")
+            if r.get("unit"):
+                if unit != r["unit"] + ".service":
+                    continue
+                how = "exact"
+            else:
+                if str(e.get("COREDUMP_UID")) != str(r["uid"]) or not unit.startswith("session-"):
+                    continue
+                cwd = e.get("COREDUMP_CWD", "")
+                if not (cwd.startswith(r["dir"]) or "/builds/" in cwd or "/trees/" in cwd):
+                    continue
+                how = "probable"
+            exe = e.get("COREDUMP_EXE", "?")
+            cores.append({"exe": exe, "pid": e.get("COREDUMP_PID"), "signal": e.get("COREDUMP_SIGNAL_NAME"),
+                          "attribution": how, "noisy": os.path.basename(exe) in (self.site.get("noisy_cores") or [])})
+        if not cores:
+            return
+        res.setdefault("counts", {})["cores"] = cores[:50]
+        real = [c for c in cores if not c["noisy"]]
+        names = sorted({os.path.basename(c["exe"]) for c in real})
+        if real:
+            res["summary"] = (res.get("summary") or "") + f"; {len(real)} core(s): {', '.join(names)[:120]}"
+            if res.get("status") == "passed":
+                res["status"] = "failed"        # something crashed during a 'passing' test: not a pass
+        # backtraces for the agent, next to the logs (coredumpctl needs root for other users' cores)
+        try:
+            with open(os.path.join(r["dir"], "cores.txt"), "w") as f:
+                for c in real[:5]:
+                    f.write(f"===== {c['exe']} pid {c['pid']} {c['signal']} ({c['attribution']})\n")
+                    f.write(subprocess.run(["coredumpctl", "info", "--no-pager", str(c["pid"])], capture_output=True,
+                                           text=True, timeout=300).stdout[-60000:])
+            self.chown(os.path.join(r["dir"], "cores.txt"), r["uid"])
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     def finish_build(self, bid, res):
         b = self.db.one("SELECT * FROM builds WHERE id=?", bid)
@@ -822,6 +917,14 @@ def read_json(p):
         return None
 
 
+def unit_active(unit):
+    if not unit:
+        return False
+    r = subprocess.run(["systemctl", "show", "-p", "ActiveState", "--value", unit + ".service"], capture_output=True,
+                       text=True)
+    return r.stdout.strip() in ("active", "activating", "deactivating", "reloading")
+
+
 def terminate(proc):
     try:
         os.killpg(proc.pid, 15)
@@ -880,7 +983,12 @@ def main():
         except Exception:
             traceback.print_exc()
         time.sleep(1)
-    # graceful: running steps finish; nothing new starts
+    if br.root_mode:
+        # steps run in their own systemd units and outlive us; the next broker re-adopts them
+        print(f"cq-broker: stopping; {len(br.running)} running steps continue in their units", flush=True)
+        srv.shutdown()
+        return
+    # dev mode: steps are our children, so finish them first; nothing new starts
     print(f"cq-broker: stopping; waiting for {len(br.running)} running steps", flush=True)
     while br.running:
         with br.lock:
