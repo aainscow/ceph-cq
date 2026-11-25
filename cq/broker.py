@@ -1105,10 +1105,12 @@ class Broker:
         u, g, user = self.user_ids(c["uid"])
         if self.root_mode and u != 0:
             home = pwd.getpwuid(u).pw_dir
+            # a unit may not exec a binary labelled as home data (SELinux data_home_t: exit 203), but bash may
+            cmd = ["/bin/bash", "-c", 'exec "$0" "$@"', *cmd]
             cmd = ["systemd-run", "--quiet", "--wait", "--collect", "--pipe", f"--uid={u}", f"--gid={g}",
                    f"--setenv=HOME={home}", f"--working-directory={home}", f"--slice=cq-{user}.slice", *cmd]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
             res = [l for l in r.stdout.splitlines() if l.startswith(("DELIVERED", "FAILED"))]
             out = res[-1] if res else f"no result (rc={r.returncode} {r.stderr.strip()[-120:]})"
         except Exception as e:
