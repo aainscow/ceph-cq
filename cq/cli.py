@@ -69,13 +69,21 @@ def read_spec(path):
 
 # ---------------------------------------------------------------- commands
 def cmd_hello(site, a):
-    r = call(site, "hello", name=a.name, was=a.was, role=a.role)
+    r = call(site, "hello", name=a.name, was=a.was, role=a.role, cwd_base=os.path.basename(os.getcwd()))
     if a.json:
         return out(a, r)
     c = r["client"]
     primer = r.get("primer") or ""
-    print(f"You are {c['name']!r} (user {c['user']}). That is the name the user sees next to your work in "
-          f"`cq top`. If your chat is renamed, run: cq hello --name \"<new name>\" --was \"{c['name']}\"\n")
+    print(f"You are {c['name']!r} (user {c['user']}).\n\n"
+          f"Why the name matters: it is for a HUMAN. The user runs many chats at once and watches cq top. Your name "
+          f"is how they tell which of their chats a plan, a message or a feature request came from, and which chat to "
+          f"go to when something needs them. A name they don't recognise makes your work anonymous to them.\n"
+          f"- So use your chat's title exactly as the user sees it in their Claude app (in Claude Code: the "
+          f"/rename name), e.g. \"KERNEL\" or \"batch10 backports\". Not your working directory, project, host, "
+          f"or a handle you made up.\n"
+          f"- If you are not certain what the user calls this chat, ask them, then fix it: "
+          f"cq hello --name \"<the title>\" --was \"{c['name']}\"\n"
+          f"- If the user renames your chat, do the same.\n")
     v = r.get("version") or {}
     print(f"cq {v.get('short', '?')} ({time.strftime('%Y-%m-%d', time.gmtime(v.get('time', 0)))}). Mode: {r['mode']}. Trees: " + ", ".join(f"{k} ({v['toolchain']}{', external' if v['external'] else ''})"
                                                    for k, v in r["site"]["trees"].items()))

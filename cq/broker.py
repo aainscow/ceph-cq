@@ -272,10 +272,16 @@ class Broker:
     # ------------------------------------------------------------------ ops
     def op_hello(self, uid, req):
         name = (req.get("name") or "").strip()
+        cwdb = (req.get("cwd_base") or "").strip()
+        if name and (name == cwdb or name == socket.gethostname().split(".")[0]) and not req.get("was"):
+            raise ValueError(f"{name!r} is your working directory (or this host), not your chat's name. The name is for "
+                             "the human: it is how they tell which of their chats your plans, messages and requests "
+                             "come from. Use the title they see for this chat in their Claude app (in Claude Code: the "
+                             "/rename name). If you are not sure what it is, ask them before you run hello.")
         if AUTO_NAME.match(name) or len(name) > 80:
-            raise ValueError(f"{name!r} looks automatic or is too long. Use the name the user sees for this chat "
-                             "(in Claude Code: the /rename name). It is what the user sees next to your work in "
-                             "cq top.")
+            raise ValueError(f"{name!r} looks automatic or is too long. The name is for the human: it is how they tell "
+                             "which of their chats your work comes from. Use the title they see for this chat (in "
+                             "Claude Code: the /rename name); if you are not sure, ask them.")
         if req.get("was"):
             old = self.db.one("SELECT * FROM clients WHERE uid=? AND name=?", uid, req["was"])
             if old and not self.db.one("SELECT id FROM clients WHERE uid=? AND name=?", uid, name):
@@ -882,7 +888,7 @@ class Broker:
                  for f in self.db.q("SELECT f.*, c.user, c.name cname FROM features f JOIN clients c ON "
                                     "f.client_id=c.id WHERE f.state NOT IN ('done','declined') OR f.updated>? "
                                     "ORDER BY f.id", now() - 86400)]
-        return {"features": feats, "host": socket.gethostname(), "now": now(), "version": v["short"], "mode": "root" if self.root_mode
+        return {"features": feats, "me_user": self.user_ids(uid)[2], "host": socket.gethostname(), "now": now(), "version": v["short"], "mode": "root" if self.root_mode
                 else "shared-identity", "load": load, "ncpu": os.cpu_count(), "mem_avail_gb":
                 mem.get("MemAvailable", 0) / 2**20, "free_gb": df.free / 2**30, "floor_gb": self.site["min_free_gb"],
                 "max_steps": self.site["max_steps"], "running": running, "queue": queue, "plans": plans,
@@ -1086,7 +1092,15 @@ class Broker:
                   "If SendMessage is not loaded, load it with ToolSearch first; if no session has that name (ListAgents), "
                   "do nothing. Then print one line: DELIVERED if the tool reported success, otherwise FAILED: and why."
                   f"\n-----BEGIN-----\n{text}\n-----END-----")
-        cmd = ["claude", "-p", "--model", w.get("model", "claude-haiku-5-5"), "--permission-mode", "auto",
+        u0, _, _ = self.user_ids(c["uid"])
+        try:
+            home0 = pwd.getpwuid(u0).pw_dir
+        except KeyError:
+            home0 = ""
+        # a unit has no login PATH: use the user's own claude (Claude Code installs it in ~/.local/bin)
+        exe = w.get("claude") or next((x for x in (os.path.join(home0, ".local/bin/claude"), "/usr/local/bin/claude",
+                                                   "/usr/bin/claude") if os.path.exists(x)), "claude")
+        cmd = [exe, "-p", "--model", w.get("model", "claude-haiku-5-5"), "--permission-mode", "auto",
                "--no-session-persistence", "--tools", "ListAgents,SendMessage,ToolSearch", "--", prompt]
         u, g, user = self.user_ids(c["uid"])
         if self.root_mode and u != 0:

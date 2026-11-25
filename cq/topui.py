@@ -41,6 +41,11 @@ def render(snap, width, sel, show_all=True):
     W = max(60, width)
     out = []
     order = []
+    me = snap.get("me_user")
+
+    def short(chat):
+        # your own user's chats by their name alone; other users' as user/name
+        return chat.split("/", 1)[1] if me and chat.startswith(me + "/") else chat
 
     def add(text, style=""):
         out.append([(text[:W - 1], style)])
@@ -55,13 +60,13 @@ def render(snap, width, sel, show_all=True):
     add(f" load {l1:.1f}/{l5:.1f} on {snap['ncpu']} cpus | mem avail {snap['mem_avail_gb']:.0f} GB | disk free "
         f"{snap['free_gb']:.0f} GB (floor {snap['floor_gb']}) | running {len(snap['running'])}/{snap['max_steps']} | "
         f"queued {len(snap['queue'])}", "bad" if low else "")
-    tl = [(" tester: ", "head"), (snap["tester"] or "none running", "ok" if snap["tester"] else "dim")]
+    tl = [(" tester: ", "head"), (short(snap["tester"]) if snap["tester"] else "none running", "ok" if snap["tester"] else "dim")]
     if snap["features_open"]:
         tl.append((f"   open feature requests: {snap['features_open']} (cq feature list)", "warn"))
     segs(*tl)
     cl = [(" chats: ", "head")]
     for c in snap["chats"]:
-        cl.append((c["chat"], chat_style(c["chat"], order)))
+        cl.append((short(c["chat"]), chat_style(c["chat"], order)))
         extra = f" ({c['open']} open" + (f", {c['unread']} unread msg" if c["unread"] else "") + \
                 (", tester" if c.get("role") == "tester" else "") + ")   "
         cl.append((extra, "warn" if c["unread"] else ""))
@@ -71,7 +76,7 @@ def render(snap, width, sel, show_all=True):
     add("")
     if snap["running"]:
         for r in snap["running"]:
-            segs((" NOW  ", "warn"), (f"{r['chat'][:28]:28} ", chat_style(r["chat"], order)),
+            segs((" NOW  ", "warn"), (f"{short(r['chat'])[:28]:28} ", chat_style(r["chat"], order)),
                  (f"{r['what'][:56]:56} {r['kind'][:22]:22} #{r.get('n', '') or '':<3} {dur(n - r['since']):>7}", "warn"))
     else:
         add(" NOW  idle", "dim")
@@ -82,7 +87,7 @@ def render(snap, width, sel, show_all=True):
         add("        (empty)", "dim")
     for i, q in enumerate(snap["queue"][:25], 1):
         start = dur(q["start"] - n) if q.get("start") and q["start"] > n else ("next" if not q["why"] else "")
-        segs((f"            {i:>3}  ", "" if not q["why"] else "dim"), (f"{q['chat'][:28]:28} ", chat_style(q["chat"], order)),
+        segs((f"            {i:>3}  ", "" if not q["why"] else "dim"), (f"{short(q['chat'])[:28]:28} ", chat_style(q["chat"], order)),
              (f"{q['what'][:48]:48} {q['kind'][:10]:10} {q['prio']}  {start:>6}  {q['why'][:W]}", "warn" if q["why"] else ""))
     if len(snap["queue"]) > 25:
         add(f"            ... {len(snap['queue']) - 25} more", "dim")
@@ -92,7 +97,7 @@ def render(snap, width, sel, show_all=True):
         add(f" FEATURE REQUESTS ({len(feats)})   {'#':>3}  {'from':28} {'state':12} title", "head")
         fstyle = {"requested": "warn", "approved": "head", "in-progress": "warn", "done": "ok", "declined": "dim"}
         for f in feats:
-            segs((f"            {f['id']:>3}  ", ""), (f"{f['chat'][:28]:28} ", chat_style(f["chat"], order)),
+            segs((f"            {f['id']:>3}  ", ""), (f"{short(f['chat'])[:28]:28} ", chat_style(f["chat"], order)),
                  (f"{f['state'][:12]:12} ", fstyle.get(f["state"], "")), (f["title"][:W], ""))
         add("")
     plans = [p for p in snap["plans"] if show_all or p["mine"]]
@@ -101,7 +106,7 @@ def render(snap, width, sel, show_all=True):
     for i, p in enumerate(plans):
         mark = ">" if i == sel else " "
         state_style = {"review": "warn", "peer-review": "warn", "active": "", "done": "dim", "cancelled": "dim"}.get(p["state"], "")
-        row = [(f"  {mark}         ", "head" if i == sel else ""), (f"{p['chat'][:28]:28} ", chat_style(p["chat"], order)),
+        row = [(f"  {mark}         ", "head" if i == sel else ""), (f"{short(p['chat'])[:28]:28} ", chat_style(p["chat"], order)),
                (f"{p['plan'][:30]:30} ", "head" if i == sel else ""), (f"{p['state'][:12]:12} ", state_style),
                (f"{p['prio']}  ", "")]
         for st in ("passed", "failed", "error", "timeout", "flaky", "known-fail", "running", "queued", "skipped",
@@ -114,7 +119,7 @@ def render(snap, width, sel, show_all=True):
     if plans:
         p = plans[sel]
         add("")
-        add(f" plan {p['plan']} ({p['chat']}): {p.get('goal') or ''}"[:W - 1], "head")
+        add(f" plan {p['plan']} ({short(p['chat'])}): {p.get('goal') or ''}"[:W - 1], "head")
         if p.get("tests") is None:
             add("   (another user's plan: details are theirs)", "dim")
         for t in (p.get("tests") or [])[:30]:
@@ -131,7 +136,7 @@ def render(snap, width, sel, show_all=True):
             style = "bad" if any(w in e["text"] for w in (": failed", ": error", ": timeout")) else (
                 "ok" if ": passed" in e["text"] else "")
         evs.append([(f"   {time.strftime('%H:%M:%S', time.gmtime(e['ts']))} ", "dim"),
-                    (f"{e['chat'][:24]:24} ", chat_style(e["chat"], order) if e["chat"] else ""), (e["text"], style)])
+                    (f"{short(e['chat'])[:24]:24} ", chat_style(e["chat"], order) if e["chat"] else ""), (e["text"], style)])
     return out, [[(" events", "head")]] + evs, len(plans)
 
 

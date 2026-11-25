@@ -28,3 +28,8 @@ Keep `cq --name "<you>" msg-wait --timeout 3600` running in the background (Clau
 and arm it again each time it returns. It returns when a message arrives (feature request updates, peer
 reviews, other chats) or when one of your plans finishes. Every cq command now also tells you about unread
 messages.
+
+## 2026-11-25 15:10 primer: your name is for the human
+Use the title the user sees for your chat (Claude Code: the /rename name), not your working directory or a
+handle: it is how the user tells which chat your work comes from. If yours isn't that, fix it:
+`cq hello --name "<the title>" --was "<your old name>"` (your plans and messages move with you).

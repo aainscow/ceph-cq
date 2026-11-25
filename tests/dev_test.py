@@ -114,6 +114,10 @@ def main():
         r = subprocess.run([*CQ, "hello", "--name", "host-12"], capture_output=True, text=True, env=ENV)
         check(r.returncode != 0 and "automatic" in r.stderr, "an automatic-looking name is refused")
         check("You are 'cq dev test'" in cq("hello", "--name", NAME), "hello registers the name")
+        d = os.path.join(work, "kport")
+        os.makedirs(d, exist_ok=True)
+        r = subprocess.run([*CQ, "hello", "--name", "kport"], capture_output=True, text=True, env=ENV, cwd=d)
+        check(r.returncode != 0 and "working directory" in r.stderr, "a name that is just the working directory is refused")
 
         print("plan 1: kinds, guard, expect fail, base runs")
         cq("submit", "-", inp="""
