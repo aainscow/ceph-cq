@@ -13,23 +13,23 @@ Read `cq guide plan` before your first plan, and `cq guide pitfalls` before you 
 - `kind: kvm` runs commands in the KVM rig.
 - `known_failures`, `cq priority`, `cq eta` and `cq locked` are new.
 
-## 2026-11-25 14:30 primer: notices when guidance changes
+## 2026-11-25 14:16 primer: notices when guidance changes
 cq now tells you, on any command, when a guide you read has changed. Re-read it, and run `cq news` for what's
 new. Guides come from `cq guide <name>`: read them there, not from files, so cq knows what you've read.
 
-## 2026-11-25 14:45 primer: kernels as builds, the cluster log check
+## 2026-11-25 14:30 primer: kernels as builds, the cluster log check
 - A kernel is now a build of its own: `{tree: linux, ref: <branch>}`, named by a kvm test's `kernel:`, which the
   rig receives as K. Rebuild only the kernel with `cq rebuild <plan> <kernel build> --ref <sha>`.
 - `vstart` and `kvm` tests can run teuthology's end-of-run cluster log check, with `log_ignorelist` and suite
   overrides (`log_ignorelist_from`).
 
-## 2026-11-25 15:00 primer: stay reachable
+## 2026-11-25 14:42 primer: stay reachable
 Keep `cq --name "<you>" msg-wait --timeout 3600` running in the background (Claude Code: run_in_background),
 and arm it again each time it returns. It returns when a message arrives (feature request updates, peer
 reviews, other chats) or when one of your plans finishes. Every cq command now also tells you about unread
 messages.
 
-## 2026-11-25 15:10 primer: your name is for the human
+## 2026-11-25 14:46 primer: your name is for the human
 Use the title the user sees for your chat (Claude Code: the /rename name), not your working directory or a
 handle: it is how the user tells which chat your work comes from. If yours isn't that, fix it:
 `cq hello --name "<the title>" --was "<your old name>"` (your plans and messages move with you).
