@@ -35,9 +35,34 @@ tests:
   custom:    {kind: shell, build: b, cmd: 'bin/ceph-dencoder version', timeout: 60}
 ```
 
-- **Kinds** (this phase): `ctest`, `gtest`, `standalone` (a glob expands to one test per script),
-  `shell` (with the build's binaries and Python first in your environment; `$CQ_PORT_BASE` is a free port
-  block of yours). Vstart clusters, tox, teuthology, KVM: next phases.
+- **Kinds:**
+  - `ctest`, `gtest`;
+  - `standalone`: a glob expands to one test per script;
+  - `shell`: with the build's binaries and Python first in your environment; `$CQ_PORT_BASE` is a free port
+    block of yours;
+  - `vstart`: a cluster plus workloads (below).
+
+  Tox, teuthology and KVM come in later phases.
+- **vstart:**
+  - The cluster runs in RAM by default. Use `disk: true` for anything with commit or crash races: RAM hides
+    them.
+  - After each workload cq checks for OSDs that died and for new asserts or signals in the daemon logs. If
+    anything fails, the cluster's logs are kept as `out-logs.tgz`.
+
+  ```yaml
+  cluster:
+    kind: vstart
+    build: b
+    osds: 4                     # mons, mgrs, mdss (mdss > 0 also creates a CephFS)
+    disk: false
+    pools: [{name: rep, type: replicated, pg: 16},
+            {name: ecp, type: erasure, profile: 'k=2 m=1 crush-failure-domain=osd', fastec: true}]
+    commands: ['osd pool set rep size 2']          # ceph commands after the pools
+    workloads:
+      - {type: gtest, binary: ceph_test_rados_api_io_pp, filter: '*', timeout: 1800}
+      - {type: io_sequence, args: [--pool, ecp, --parallel, '4'], timeout: 600, cap_ok: true}   # runs until stopped
+      - {type: shell, name: bench, cmd: 'rados -p rep bench 30 write --no-cleanup'}
+  ```
 - **`expect: fail`** with `script_from`: run your new test on base code. It must fail there, which is how you
   show the test catches the bug.
 - **`alone: true`** for timing-sensitive tests: they wait for the host to empty.

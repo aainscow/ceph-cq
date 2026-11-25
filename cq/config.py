@@ -12,6 +12,9 @@ DEFAULTS = {
     "group": "cq",                    # shared group for ccache, base builds (root mode only)
     "max_steps": 4,                   # steps running at once, all users together
     "max_builds": 1,                  # builds running at once
+    "max_clusters": 3,                # vstart clusters running at once
+    "cluster_ram_dir": "/dev/shm/cq", # vstart clusters (fast; hides commit races: use disk: true for those)
+    "cluster_disk_dir": None,         # disk: true clusters; default: <root>/clusters
     "max_build_jobs": 32,             # ninja -j for a build
     "min_free_gb": 15,                # automatic cleanup below this
     "disk_path": None,                # filesystem to watch; default: root
@@ -58,6 +61,7 @@ class Site:
         self.socket = self.c["socket"] or os.path.join(self.root, "broker.sock")
         self.db = os.path.join(self.root, "cq.db")
         self.disk_path = self.c["disk_path"] or self.root
+        self.cluster_disk_dir = self.c["cluster_disk_dir"] or os.path.join(self.root, "clusters")
         self.trees = {}
         for name, t in (self.c.get("trees") or {}).items():
             tt = dict(TREE_DEFAULTS)

@@ -49,6 +49,10 @@ class Broker:
                         (os.path.join(site.root, "shared"), 0o755), (site.shared_builds_dir(), 0o2777)):
             os.makedirs(d, exist_ok=True)
             os.chmod(d, mode)
+        # vstart cluster directories: every user creates its own subdirectory (sticky, like /tmp)
+        for d in (site["cluster_ram_dir"], site.cluster_disk_dir):
+            os.makedirs(d, exist_ok=True)
+            os.chmod(d, 0o1777)
         if self.root_mode:
             try:
                 os.chown(site.shared_builds_dir(), -1, grp.getgrnam(site["group"]).gr_gid)
@@ -437,6 +441,9 @@ class Broker:
             if a["alone"] and self.running:
                 break            # an alone test waits for the host to empty, and nothing jumps it
             spec = jload(a["tspec"])
+            if a["kind"] == "vstart" and sum(1 for r in self.running.values() if r.get("test_kind") == "vstart") \
+                    >= self.site["max_clusters"]:
+                continue
             locks = []
             if a["kind"] == "standalone":
                 locks = self.script_ports(b, spec)
@@ -582,7 +589,8 @@ class Broker:
         self.mkdir_for(d, a["uid"])
         bdir = b["path"]
         step = {"kind": a["kind"], "test": spec, "build_dir": bdir, "src_dir": os.path.dirname(bdir.rstrip("/")),
-                "port_base": block, "timeout": int(spec.get("timeout", 3600)), "attempt_id": a["id"]}
+                "port_base": block, "timeout": int(spec.get("timeout", 3600)), "attempt_id": a["id"],
+                "cluster_ram_dir": self.site["cluster_ram_dir"], "cluster_disk_dir": self.site.cluster_disk_dir}
         if spec.get("script_from_build"):
             sb = self.db.one("SELECT * FROM builds WHERE id=?", spec["script_from_build"])
             if not sb or sb["status"] != "ready":
@@ -597,6 +605,7 @@ class Broker:
                   now(), d, b["sha"], jdump({"base": block, "locked": locks}), a["id"])
         self.db.x("UPDATE tests SET status='running' WHERE id=?", a["test_id"])
         self.spawn(a["uid"], sp, key, "test", block, locks, alone=bool(a["alone"]))
+        self.running[key]["test_kind"] = a["kind"]
         return True
 
     def free_key(self, key):

@@ -271,6 +271,193 @@ def do_standalone(st):
             "failure": fail}
 
 
+def do_vstart(st):
+    """A vstart cluster, workloads against it, a crash check after each, teardown. Cluster logs are kept (as
+    out-logs.tgz) when anything failed."""
+    import fcntl
+    import glob
+    import tarfile
+    s, t = st.s, st.s["test"]
+    bdir = s["build_dir"]
+    base = s["cluster_disk_dir"] if t.get("disk") else s["cluster_ram_dir"]
+    D = os.path.join(base, str(os.getuid()), f"a{s['attempt_id']}")
+    shutil.rmtree(D, ignore_errors=True)
+    os.makedirs(D)
+    conf = os.path.join(D, "ceph.conf")
+    env = ceph_env(bdir, dict(t.get("env") or {}, VSTART_DEST=D, CEPH_CONF=conf, CEPH_PORT=str(s["port_base"]),
+                              CQ_PORT_BASE=str(s["port_base"])))
+    nosd, mdss = int(t.get("osds", 3)), int(t.get("mdss", 0))
+    venv = dict(env, MON=str(t.get("mons", 1)), MGR=str(t.get("mgrs", 1)), MDS=str(mdss), OSD=str(nosd),
+                FS="1" if mdss else "0")
+    vcmd = [os.path.join(s["src_dir"], "src/vstart.sh"), "-n", "-x", "--without-dashboard"]
+    for o in t.get("options") or []:
+        vcmd += ["-o", o]
+    ceph = [os.path.join(bdir, "bin/ceph"), "-c", conf]
+
+    def ceph_q(*args, timeout=30):
+        try:
+            r = subprocess.run(ceph + list(args), capture_output=True, text=True, cwd=bdir, env=dict(os.environ, **env),
+                               timeout=timeout)
+            return r.stdout
+        except subprocess.TimeoutExpired:
+            return ""
+
+    # cluster starts are serialized host-wide (cephx and port races when several clusters start at once)
+    lockdir = os.path.join(s["cluster_ram_dir"], ".locks")
+    os.makedirs(lockdir, exist_ok=True)
+    up, n_up = False, 0
+    for attempt in range(1 + int(t.get("retries", 2))):
+        with open(os.path.join(lockdir, "vstart-start"), "a") as lf:
+            try:
+                os.chmod(lf.name, 0o666)
+            except OSError:
+                pass
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            rc, to = st.run(vcmd, cwd=bdir, env=venv, timeout=1200)
+            if rc == 0:
+                # vstart can report success with OSDs that never joined (the cephx start-up race)
+                for _ in range(24):
+                    try:
+                        n_up = json.loads(ceph_q("osd", "stat", "-f", "json") or "{}").get("num_up_osds", 0)
+                    except ValueError:
+                        n_up = 0
+                    if n_up == nosd:
+                        up = True
+                        break
+                    time.sleep(5)
+        if up:
+            break
+        st.say(f"vstart rc={rc}, {n_up}/{nosd} OSDs up; restarting the cluster (attempt {attempt + 1})")
+        stop_cluster(st, D)
+        time.sleep(20)
+    rows = []
+    seen = set()
+    if up:
+        sh = lambda c: st.run(" ".join(ceph) + " " + c, cwd=bdir, env=env, shell=True, timeout=300)
+        for p in t.get("pools") or []:
+            name = p["name"]
+            if p.get("type", "replicated") == "erasure":
+                sh(f"osd erasure-code-profile set {name}-prof {p.get('profile', 'k=2 m=1 crush-failure-domain=osd')}")
+                sh(f"osd pool create {name} {p.get('pg', 16)} {p.get('pg', 16)} erasure {name}-prof")
+                if p.get("overwrites", True):
+                    sh(f"osd pool set {name} allow_ec_overwrites true")
+                if "fastec" in p:
+                    sh(f"osd pool set {name} allow_ec_optimizations {'true' if p['fastec'] else 'false'}")
+            else:
+                sh(f"osd pool create {name} {p.get('pg', 16)}")
+            if p.get("application"):
+                sh(f"osd pool application enable {name} {p['application']}")
+        for c in t.get("commands") or []:
+            sh(c)
+        for i, w in enumerate(t.get("workloads") or []):
+            wname = w.get("name") or w.get("binary") or w.get("type")
+            tw = time.time()
+            mark = len(st.text())
+            wt = w.get("timeout", 1800)
+            if w["type"] == "gtest":
+                cmd = [os.path.join(bdir, "bin", w["binary"]), *w.get("args", [])]
+                if w.get("filter"):
+                    cmd.append(f"--gtest_filter={w['filter']}")
+                rc, to = st.run(cmd, cwd=st.dir, env=env, timeout=wt)
+                seg = st.text()[mark:]
+                ran = sum(int(x) for x in re.findall(r"^\[=+\] (\d+) tests? from \d+ test (?:suites?|cases?) ran", seg, re.M))
+                fl = sorted(set(n for n in re.findall(r"^\[  FAILED  \] ([\w/.]+)", seg, re.M) if not n.isdigit()))
+                ok = rc == 0 and ran > 0 and not fl
+                summ = f"{ran} ran" + (f", failed: {', '.join(fl[:5])}" if fl else "") + ("" if ran else " (0 tests ran)")
+            elif w["type"] == "io_sequence":
+                rc, to = st.run([os.path.join(bdir, "bin/ceph_test_rados_io_sequence"), *w.get("args", [])], cwd=st.dir,
+                                env=env, timeout=wt)
+                errs = len(re.findall(r"FAILED|Miscompare|mismatch", st.text()[mark:]))
+                ok = (rc == 0 or (to and w.get("cap_ok", True))) and not errs
+                summ = f"rc={rc}{' (ran to its time cap)' if to else ''}, error lines {errs}"
+            else:  # shell
+                rc, to = st.run(w["cmd"], cwd=bdir, env=env, shell=True, timeout=wt)
+                ok = rc == 0 or bool(to and w.get("cap_ok"))
+                summ = f"rc={rc}"
+            crash = cluster_check(D, nosd, seen)
+            if crash:
+                ok = False
+                summ += f"; {crash}"
+            rows.append({"name": wname, "ok": ok, "timeout": to, "summary": summ, "seconds": int(time.time() - tw),
+                         "log_from": mark})
+        end_mark = len(st.text())
+        for j, r in enumerate(rows):          # each workload's own part of the log, for its failure excerpt
+            r["log_to"] = rows[j + 1]["log_from"] if j + 1 < len(rows) else end_mark
+        st.run(" ".join(ceph) + " health detail; " + " ".join(ceph) + " crash ls", cwd=bdir, env=env, shell=True,
+               timeout=120)
+    stop_cluster(st, D)
+    ok = up and rows and all(r["ok"] for r in rows)
+    out = os.path.join(D, "out")
+    if not ok and os.path.isdir(out):
+        with tarfile.open(os.path.join(st.dir, "out-logs.tgz"), "w:gz") as tf:
+            for p in glob.glob(os.path.join(out, "*.log")):
+                tf.add(p, arcname=os.path.basename(p))
+    shutil.rmtree(D, ignore_errors=True)
+    with open(os.path.join(st.dir, "workloads.json"), "w") as f:
+        json.dump(rows, f, indent=1)
+    counts = {"ran": len(rows), "passed": sum(r["ok"] for r in rows), "failed": sum(not r["ok"] for r in rows),
+              "failed_names": [r["name"] for r in rows if not r["ok"]]}
+    if not up:
+        return {"status": "error", "summary": f"vstart did not come up ({n_up}/{nosd} OSDs)", "counts": counts,
+                "failure": excerpt_build(st.text())}
+    if not rows:
+        return {"status": "error", "summary": "no workloads ran", "counts": counts}
+    summ = "; ".join(f"{r['name']}: {'ok' if r['ok'] else 'FAIL'} ({r['summary'][:80]})" for r in rows)
+    fail = None
+    if not ok:
+        r = next(r for r in rows if not r["ok"])
+        fail = f"workload {r['name']}: {r['summary']}\n" + "\n".join(
+            st.text()[r["log_from"]:r.get("log_to")].splitlines()[-30:])
+    return {"status": "passed" if ok else ("timeout" if any(r["timeout"] and not r["ok"] for r in rows) else "failed"),
+            "summary": summ, "counts": counts, "failure": fail}
+
+
+def stop_cluster(st, D):
+    """Stop the cluster in D: its daemons are the ones started with -c D/ceph.conf. FUSE clients first (a mount
+    under D keeps the teardown waiting: v1, 2026-11-24)."""
+    rD = os.path.realpath(D)
+    try:
+        mounts = [l.split()[1] for l in open("/proc/mounts") if l.split()[1].startswith(rD + "/")]
+    except OSError:
+        mounts = []
+    for mp in mounts:
+        subprocess.run(["fusermount", "-uz", mp], capture_output=True)
+    uid = str(os.getuid())
+    subprocess.run(["pkill", "-KILL", "-u", uid, "-f", rf"(ceph|rbd)-fuse .*-c {re.escape(D)}/ceph\.conf"])
+    pat = rf"ceph-(mon|osd|mgr|mds) .*-c {re.escape(D)}/ceph\.conf"
+    for sig, wait in (("-TERM", 90), ("-KILL", 15)):
+        if subprocess.run(["pgrep", "-u", uid, "-f", pat], capture_output=True).returncode != 0:
+            break
+        subprocess.run(["pkill", sig, "-u", uid, "-f", pat])
+        for _ in range(wait // 3):
+            time.sleep(3)
+            if subprocess.run(["pgrep", "-u", uid, "-f", pat], capture_output=True).returncode != 0:
+                break
+    st.say(f"cluster {D} stopped" + (f" (lazy-unmounted {len(mounts)} leftover mounts)" if mounts else ""))
+
+
+def cluster_check(D, nosd, seen):
+    """A crash since the last check: OSD processes missing, or a log newly showing an assert or a signal."""
+    import glob
+    pat = rf"ceph-osd .*-c {re.escape(D)}/ceph\.conf"
+    up = len(subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", pat], capture_output=True, text=True).stdout.split())
+    asserts = []
+    for p in glob.glob(os.path.join(D, "out", "*.log")):
+        b = os.path.basename(p)
+        if b in seen:
+            continue
+        with open(p, "rb") as f:
+            if re.search(rb"FAILED ceph_assert|Caught signal \((?!Terminated)", f.read()):
+                asserts.append(b)
+    seen.update(asserts)
+    bad = []
+    if up != nosd:
+        bad.append(f"osd processes {up}/{nosd}")
+    if asserts:
+        bad.append("assert/signal in " + " ".join(asserts))
+    return "; ".join(bad)
+
+
 def section(text, pattern, n):
     m = re.search(pattern, text)
     return section_at(text, m.start(), n) if m else None
@@ -284,7 +471,8 @@ def section_at(text, pos, n, before=False):
     return "\n".join(l[:300] for l in all_[a:b])
 
 
-KIND_FN = {"build": do_build, "shell": do_shell, "ctest": do_ctest, "gtest": do_gtest, "standalone": do_standalone}
+KIND_FN = {"build": do_build, "shell": do_shell, "ctest": do_ctest, "gtest": do_gtest, "standalone": do_standalone,
+           "vstart": do_vstart}
 
 
 def main(path):

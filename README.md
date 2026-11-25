@@ -9,7 +9,7 @@ loop. See [DESIGN.md](DESIGN.md).
   fair share between users, and port and slot leases. Every step runs as the submitting user through
   `systemd-run --uid` in a per-user slice.
 - **Plans:** builds (git worktrees, cmake/ninja, shared ccache, one clean retry) and tests (`ctest`, `gtest`,
-  `standalone`, `shell`).
+  `standalone`, `shell`, `vstart` clusters with gtest, io_sequence and shell workloads).
 - **Per-test status and history:** re-runs, `flaky` detection, a 0-tests-ran guard, skip counts and reasons,
   `expect: fail` (with `script_from`), automatic base runs with a verdict, port locks for hard-coded
   standalone ports, `alone`.

@@ -12,7 +12,10 @@ KINDS = {
     "ctest": {"required": [], "optional": ["regex", "exclude", "jobs", "env"]},
     "gtest": {"required": ["binary"], "optional": ["filter", "args", "repeat", "env"]},
     "standalone": {"required": ["script"], "optional": ["function", "functions", "script_from", "env"]},
+    "vstart": {"required": ["workloads"], "optional": ["mons", "osds", "mgrs", "mdss", "disk", "pools", "commands",
+                                                       "options", "retries", "env"]},
 }
+WORKLOADS = {"gtest": ["binary"], "io_sequence": [], "shell": ["cmd"]}
 COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority"]
 
 
@@ -95,6 +98,14 @@ def validate(spec):
         cw = t.get("compare_with")
         if cw and cw not in spec["builds"]:
             raise PlanError(f"test {tname!r}: compare_with {cw!r} is not a build")
+        if kind == "vstart":
+            for i, w in enumerate(t["workloads"]):
+                wt = w.get("type") if isinstance(w, dict) else None
+                if wt not in WORKLOADS:
+                    raise PlanError(f"test {tname!r} workload {i}: type must be one of {', '.join(WORKLOADS)}")
+                for r in WORKLOADS[wt]:
+                    if r not in w:
+                        raise PlanError(f"test {tname!r} workload {i} ({wt}) needs {r!r}")
         sf = t.get("script_from")
         if sf and sf not in spec["builds"]:
             raise PlanError(f"test {tname!r}: script_from {sf!r} is not a build")
