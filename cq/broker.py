@@ -29,7 +29,7 @@ from .db import DB, jdump, jload
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXECUTOR = os.path.join(HERE, "executor.py")
 AUTO_NAME = re.compile(r"^(host|session|chat|claude)?[-_ ]?\d+$|^[0-9a-f]{8}-[0-9a-f-]{27}$|^\s*$", re.I)
-DONE = ("passed", "failed", "error", "timeout", "cancelled", "blocked", "flaky")
+DONE = ("passed", "failed", "error", "timeout", "cancelled", "blocked", "flaky", "skipped")
 
 
 def now():
@@ -459,6 +459,7 @@ class Broker:
             "AND p.state!='cancelled' ORDER BY a.queued")
         if not queued:
             return
+        queued = [a for a in queued if self.stage_ready(a)]
         # fair share: least (running / share) first, then priority, then age
         queued.sort(key=lambda a: (per_uid.get(a["uid"], 0) / self.shares(a["uid"]), a["tprio"], a["queued"]))
         builds_running = sum(1 for r in self.running.values() if r["kind"] == "build")
@@ -491,6 +492,30 @@ class Broker:
                 per_uid[a["uid"]] = per_uid.get(a["uid"], 0) + 1
                 if a["alone"]:
                     break
+
+    def stage_ready(self, a):
+        """A sequenced test's first attempt waits for every earlier stage of its plan to finish; then its stage's
+        condition decides whether it runs or is skipped. Re-runs (attempt > 1) are never gated."""
+        t = self.db.one("SELECT * FROM tests WHERE id=?", a["test_id"])
+        if not t["stage"] or a["n"] > 1:
+            return True
+        earlier = self.db.one("SELECT count(*) n FROM tests WHERE plan_id=? AND stage<? AND base_of IS NULL AND "
+                              "status IN ('queued','running','pending')", t["plan_id"], t["stage"])["n"]
+        if earlier:
+            return False
+        cond = jload(t["cond"]) if t["cond"] else None
+        if cond:
+            bad = []
+            for want, names in cond.items():
+                for n in names:
+                    rows = self.db.q("SELECT status FROM tests WHERE plan_id=? AND (name=? OR name LIKE ?) AND "
+                                     "base_of IS NULL", t["plan_id"], n, n + "/%")
+                    if not rows or any(r["status"] != want for r in rows):
+                        bad.append(f"{n} not {want}")
+            if bad:
+                self.finish_attempt(a["id"], {"status": "skipped", "summary": "skipped: " + "; ".join(bad)})
+                return False
+        return True
 
     def script_ports(self, b, spec):
         src = os.path.dirname(b["path"].rstrip("/")) if b["path"] else None

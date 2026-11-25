@@ -110,7 +110,7 @@ def cmd_show(site, a):
     for t in p["tests"]:
         last = t["attempts"][-1] if t["attempts"] else {}
         hist = "".join({"passed": "+", "failed": "x", "error": "E", "timeout": "T", "running": ">", "queued": ".",
-                        "cancelled": "c", "blocked": "B"}.get(x["status"], "?") for x in t["attempts"])
+                        "cancelled": "c", "blocked": "B", "skipped": "s"}.get(x["status"], "?") for x in t["attempts"])
         v = f"  ({t['verdict']})" if t["verdict"] else ""
         exp = " [expect fail]" if t["expect"] == "fail" else ""
         ind = "      " if t["base_of"] else "  "

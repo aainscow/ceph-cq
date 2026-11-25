@@ -109,7 +109,36 @@ def validate(spec):
         sf = t.get("script_from")
         if sf and sf not in spec["builds"]:
             raise PlanError(f"test {tname!r}: script_from {sf!r} is not a build")
+    seq = spec.get("sequence")
+    if seq is not None:
+        if not isinstance(seq, list):
+            raise PlanError("sequence is a list of stages: {run: [tests]}, {when: {passed: [tests]}, run: [...]}")
+        named = set()
+        for i, stg in enumerate(seq):
+            if not isinstance(stg, dict) or not stg.get("run"):
+                raise PlanError(f"sequence stage {i}: needs run: [test names]")
+            for n in stg["run"]:
+                if n not in spec["tests"]:
+                    raise PlanError(f"sequence stage {i}: no test {n!r}")
+                if n in named:
+                    raise PlanError(f"sequence: test {n!r} is in two stages")
+                named.add(n)
+            for k, names in (stg.get("when") or {}).items():
+                if k not in ("passed", "failed"):
+                    raise PlanError(f"sequence stage {i}: when takes passed: or failed:")
+                for n in names:
+                    if n not in named - set(stg["run"]):
+                        raise PlanError(f"sequence stage {i}: when refers to {n!r}, which no earlier stage runs")
     return spec
+
+
+def stages(spec):
+    """test name -> (stage number, condition). Tests the sequence doesn't name run in stage 0, at once."""
+    out = {}
+    for i, stg in enumerate(spec.get("sequence") or []):
+        for n in stg["run"]:
+            out[n] = (i + 1, stg.get("when"))
+    return out
 
 
 def load_into_db(db, site, client, spec, priority=2):
@@ -146,8 +175,11 @@ def load_into_db(db, site, client, spec, priority=2):
                     for s in scripts:
                         tt = dict(t, script=s)
                         names.append((f"{tname}/{os.path.basename(s)[:-3]}", tt))
+            stg, cond = stages(spec).get(tname, (0, None))
             for n, tt in names:
-                add_test(db, pid, n, tt, builds, priority, now)
+                tid = add_test(db, pid, n, tt, builds, priority, now)
+                if stg:
+                    db.x("UPDATE tests SET stage=?, cond=? WHERE id=?", stg, jdump(cond) if cond else None, tid)
     db.event("plan", f"plan {spec['name']} submitted: {len(spec['builds'])} builds, "
              f"{db.one('SELECT count(*) c FROM tests WHERE plan_id=?', pid)['c']} tests",
              uid=client["uid"], plan_id=pid)

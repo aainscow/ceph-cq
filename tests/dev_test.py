@@ -161,6 +161,31 @@ tests:
         t = wait_done("p2")
         check(t["bug"]["status"] == "passed", "rebuild onto the fix re-runs the build's tests")
 
+        print("sequences")
+        cq("submit", "-", inp="""
+name: pseq
+builds: {b: {tree: toy, ref: fix}, base: {tree: toy, ref: base}}
+tests:
+  first:   {kind: shell, build: b, cmd: 'sleep 2'}
+  breaks:  {kind: ctest, build: base, regex: t_bug}
+  after:   {kind: shell, build: b, cmd: 'true'}
+  gated:   {kind: shell, build: b, cmd: 'true'}
+  gated-ok: {kind: shell, build: b, cmd: 'true'}
+sequence:
+  - run: [first, breaks]
+  - run: [after]
+  - when: {passed: [breaks]}
+    run: [gated]
+  - when: {failed: [breaks]}
+    run: [gated-ok]
+""")
+        t = wait_done("pseq")
+        check(t["after"]["attempts"][0]["started"] >= t["first"]["attempts"][0]["ended"],
+              "a later stage waits for the earlier ones")
+        check(t["gated"]["status"] == "skipped" and "breaks not passed" in t["gated"]["attempts"][0]["summary"],
+              "a stage whose condition fails is skipped, with the reason")
+        check(t["gated-ok"]["status"] == "passed", "a stage whose condition holds runs")
+
         print("holds, cleanup, cancel, rename")
         cq("hold", "p1", "bad", "--for", "1d", "--why", "test")
         r = json.loads(cq("--json", "clean", "logs", "--plan", "p1"))
@@ -180,7 +205,7 @@ tests:
         out = cq("hello", "--name", "cq dev test 2", "--was", NAME)
         r = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "plans"], capture_output=True,
                                       text=True, env=ENV).stdout)
-        check(len(r["plans"]) == 3, "rename keeps the chat's plans")
+        check(len(r["plans"]) == 4, "rename keeps the chat's plans")
         wt = sh(f"git -C {toy} worktree list")
         check(wt.count("\n") == 1, "builds never register worktrees in the source repo")
     finally:
