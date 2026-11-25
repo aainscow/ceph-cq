@@ -193,6 +193,11 @@ class Broker:
         for bid in {build_id or t["build_id"] for t in tests}:
             self.db.x("UPDATE builds SET status='pending', summary=NULL WHERE id=? AND status='failed'", bid)
         for t in tests:
+            if req.get("reset_history"):
+                # earlier attempts failed for reasons now fixed (the plan, the harness): they no longer count
+                # towards 'flaky'
+                nxt = (self.db.one("SELECT max(n) m FROM attempts WHERE test_id=?", t["id"])["m"] or 0) + 1
+                self.db.x("UPDATE tests SET hist_from=? WHERE id=?", nxt, t["id"])
             if req.get("alone"):
                 self.db.x("UPDATE tests SET alone=1 WHERE id=?", t["id"])
             for _ in range(times):
@@ -294,6 +299,45 @@ class Broker:
             freed += sz
             done.append({"what": it["kind"], "owner": it["owner"], "path": it["path"], "bytes": sz})
         return {"items": done, "freed": freed, "dry_run": dry}
+
+    PKG = re.compile(r"^(dnf|pip):([A-Za-z0-9][A-Za-z0-9._+-]{0,80})(==[A-Za-z0-9._+-]{1,40})?$")
+
+    def op_pkg(self, uid, req):
+        """Install a host package for a chat (site policy 'free': any user may). Only `dnf install <name>` or
+        `pip install <name>`: fixed commands with validated names, never a client-supplied command line. Runs in
+        the background (a slow dnf must not block the queue); the result is an event and in cq pkg history."""
+        c = self.client(uid, req.get("name"))
+        if self.site["packages"] != "free":
+            raise ValueError(f"this site's package policy is {self.site['packages']!r}: ask the host's admin")
+        if not self.root_mode:
+            raise ValueError("installing packages needs the root broker (this one runs in shared-identity mode)")
+        why = (req.get("why") or "").strip()
+        if not why:
+            raise ValueError("say why (--why): every install is shown to all users")
+        specs = req.get("packages") or []
+        for sp in specs:
+            if not self.PKG.match(sp):
+                raise ValueError(f"{sp!r}: give dnf:<name> or pip:<name>[==<version>]")
+        if not specs:
+            raise ValueError("name the packages: dnf:<name> pip:<name>")
+
+        def work():
+            for sp in specs:
+                mgr, _, name = sp.partition(":")
+                cmd = ["dnf", "-y", "install", name] if mgr == "dnf" else [sys.executable, "-m", "pip", "install", name]
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+                    ok, tail = r.returncode == 0, (r.stdout + r.stderr).strip().splitlines()[-1:] or [""]
+                except subprocess.TimeoutExpired:
+                    ok, tail = False, ["timed out"]
+                with self.lock:
+                    self.db.event("host", f"{c['user']}/{c['name']} {'installed' if ok else 'FAILED to install'} "
+                                  f"{sp} ({why}): {tail[0][:150]}", uid=uid)
+        threading.Thread(target=work, daemon=True).start()
+        return {"started": specs}
+
+    def op_pkg_history(self, uid, req):
+        return {"events": self.db.q("SELECT * FROM events WHERE kind='host' ORDER BY id DESC LIMIT 100")}
 
     def op_events(self, uid, req):
         c = self.client(uid, req.get("name"))
@@ -867,7 +911,10 @@ class Broker:
             st = last[-1]["status"]
             # flaky: both results on the same commit
             by_sha = {}
+            hist_from = self.db.one("SELECT hist_from FROM tests WHERE id=?", tid)["hist_from"] or 1
             for a in last:
+                if a["n"] < hist_from:
+                    continue
                 if a["status"] in ("passed", "failed"):
                     by_sha.setdefault(a["sha"], set()).add(a["status"])
             if any(len(v) == 2 for v in by_sha.values()) and last[-1]["sha"] in by_sha and len(by_sha[last[-1]["sha"]]) == 2:

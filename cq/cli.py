@@ -83,6 +83,13 @@ def cmd_hello(site, a):
             print(f"  {p['name']} [{p['state']}] " + " ".join(f"{k}:{v}" for k, v in sorted(p["tests"].items())))
         print()
     print(primer.replace("<NAME>", c["name"]))
+    try:
+        ver = subprocess.run(["git", "-c", "safe.directory=*", "-C", os.path.dirname(HERE), "log", "-1",
+                              "--format=%h %cd", "--date=short"], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        ver = ""
+    print(f"\n(cq {ver or 'version unknown'}; run hello again before each session: the guides change.)\n"
+          f"Remember: you are {c['name']!r} on this host's cq; start with `cq hello --name \"{c['name']}\"`.")
 
 
 def cmd_submit(site, a):
@@ -122,7 +129,7 @@ def cmd_show(site, a):
 
 def cmd_rerun(site, a):
     r = call(site, "rerun", name=name_of(a), plan=a.plan, tests=a.tests, failed=a.failed, times=a.times,
-             alone=a.alone, build=a.build)
+             alone=a.alone, build=a.build, reset_history=a.reset_history)
     out(a, r, "queued: " + ", ".join(f"{q['test']} #{q['attempt']}" for q in r["queued"]))
 
 
@@ -343,6 +350,26 @@ def cmd_events(site, a):
                         for e in r["events"]))
 
 
+def cmd_pkg(site, a):
+    if a.action == "history":
+        r = call(site, "pkg_history", name=name_of(a))
+        return out(a, r, "\n".join(f"{time.strftime('%m-%d %H:%M', time.gmtime(e['ts']))} {e['text']}"
+                                    for e in r["events"]) or "(no installs)")
+    r = call(site, "pkg", name=name_of(a), packages=a.packages, why=a.why)
+    out(a, r, f"installing {', '.join(r['started'])} in the background; the result shows in `cq events` and "
+              "`cq pkg history`")
+
+
+def cmd_guide(site, a):
+    topics = sorted(f[6:-3] for f in os.listdir(PROMPTS) if f.startswith("guide-") and f.endswith(".md"))
+    if not a.topic:
+        print("guides: " + ", ".join(topics) + "\n  cq guide <topic>")
+        return
+    if a.topic not in topics:
+        die(f"no guide {a.topic!r}; there are: {', '.join(topics)}")
+    print(open(os.path.join(PROMPTS, f"guide-{a.topic}.md")).read())
+
+
 def cmd_setup(site, a):
     from .setup import setup
     setup(a)
@@ -385,6 +412,8 @@ def main(argv=None):
     x.add_argument("--times", type=int, default=1)
     x.add_argument("--alone", action="store_true", help="with the host to itself")
     x.add_argument("--build", help="on another build of the plan")
+    x.add_argument("--reset-history", action="store_true",
+                   help="earlier attempts failed for reasons now fixed (plan, harness): don't count them as flaky")
     x = p("rebuild", cmd_rebuild, "point a build at a new ref (after a fix) and re-run its tests")
     x.add_argument("plan")
     x.add_argument("build")
@@ -456,6 +485,12 @@ def main(argv=None):
     x.add_argument("--timeout", type=int, default=3600)
     x = p("events", cmd_events, "what happened to your plans")
     x.add_argument("--since", type=float, default=0)
+    x = p("pkg", cmd_pkg, "install host packages (dnf:<name> pip:<name>), or show the install history")
+    x.add_argument("action", choices=["install", "history"])
+    x.add_argument("packages", nargs="*")
+    x.add_argument("--why")
+    x = p("guide", cmd_guide, "the guides: plan, areas, debug, pitfalls")
+    x.add_argument("topic", nargs="?")
     x = p("setup", cmd_setup, "set this host up for cq, or check it")
     x.add_argument("--root")
     x.add_argument("--install-service", action="store_true", help="install and start the root cq-broker unit")

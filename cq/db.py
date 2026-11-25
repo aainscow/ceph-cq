@@ -49,7 +49,8 @@ class DB:
         self.conn.executescript("BEGIN;\n" + SCHEMA + "\nCOMMIT;")   # one sync, not one per statement
         # columns added after the first release
         for table, col, decl in (("attempts", "unit", "TEXT"), ("builds", "unit", "TEXT"),
-                                 ("tests", "stage", "INTEGER DEFAULT 0"), ("tests", "cond", "TEXT")):
+                                 ("tests", "stage", "INTEGER DEFAULT 0"), ("tests", "cond", "TEXT"),
+                                 ("tests", "hist_from", "INTEGER DEFAULT 1")):
             cols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
