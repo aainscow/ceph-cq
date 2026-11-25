@@ -466,34 +466,45 @@ class Broker:
         for a in queued:
             if len(self.running) >= cap:
                 break
-            b = self.db.one("SELECT * FROM builds WHERE id=?", a["build_id"])
-            if b["status"] == "failed" or b["deleted"] and b["status"] == "failed":
-                self.finish_attempt(a["id"], {"status": "blocked", "summary": f"build {b['name']} failed: "
-                                              f"{b['summary'] or ''}"[:200]})
-                continue
-            if b["status"] == "pending" and self.ready_external(b):
-                b = self.db.one("SELECT * FROM builds WHERE id=?", a["build_id"])
-            if b["status"] != "ready":
-                if b["status"] == "pending" and builds_running < self.site["max_builds"]:
-                    if self.start_build(b):
-                        builds_running += 1
-                        per_uid[b["uid"]] = per_uid.get(b["uid"], 0) + 1
-                continue
-            if a["alone"] and self.running:
-                break            # an alone test waits for the host to empty, and nothing jumps it
-            spec = jload(a["tspec"])
-            if a["kind"] == "vstart" and sum(1 for r in self.running.values() if r.get("test_kind") == "vstart") \
-                    >= self.site["max_clusters"]:
-                continue
-            locks = []
-            if a["kind"] == "standalone":
-                locks = self.script_ports(b, spec)
-                if any(p in self.locked_ports for p in locks):
-                    continue
-            if self.start_attempt(a, b, spec, locks):
-                per_uid[a["uid"]] = per_uid.get(a["uid"], 0) + 1
-                if a["alone"]:
+            try:
+                if self.dispatch_one(a, per_uid, builds_running) == "stop":
                     break
+                builds_running = sum(1 for r in self.running.values() if r["kind"] == "build")
+            except Exception as e:
+                # one broken attempt must not stall the queue for everyone
+                traceback.print_exc()
+                self.free_key(("a", a["id"]))
+                self.finish_attempt(a["id"], {"status": "error", "summary": f"broker error starting it: {e!r}"[:300]})
+
+    def dispatch_one(self, a, per_uid, builds_running):
+        b = self.db.one("SELECT * FROM builds WHERE id=?", a["build_id"])
+        if b["status"] == "failed" or b["deleted"] and b["status"] == "failed":
+            self.finish_attempt(a["id"], {"status": "blocked", "summary": f"build {b['name']} failed: "
+                                          f"{b['summary'] or ''}"[:200]})
+            return
+        if b["status"] == "pending" and self.ready_external(b):
+            b = self.db.one("SELECT * FROM builds WHERE id=?", a["build_id"])
+        if b["status"] != "ready":
+            if b["status"] == "pending" and builds_running < self.site["max_builds"]:
+                if self.start_build(b):
+                    builds_running += 1
+                    per_uid[b["uid"]] = per_uid.get(b["uid"], 0) + 1
+            return
+        if a["alone"] and self.running:
+            return "stop"            # an alone test waits for the host to empty, and nothing jumps it
+        spec = jload(a["tspec"])
+        if a["kind"] == "vstart" and sum(1 for r in self.running.values() if r.get("test_kind") == "vstart") \
+                >= self.site["max_clusters"]:
+            return
+        locks = []
+        if a["kind"] == "standalone":
+            locks = self.script_ports(b, spec)
+            if any(p in self.locked_ports for p in locks):
+                return
+        if self.start_attempt(a, b, spec, locks):
+            per_uid[a["uid"]] = per_uid.get(a["uid"], 0) + 1
+            if a["alone"]:
+                return "stop"
 
     def stage_ready(self, a):
         """A sequenced test's first attempt waits for every earlier stage of its plan to finish; then its stage's
@@ -521,15 +532,6 @@ class Broker:
 
     def script_ports(self, b, spec):
         src = os.path.dirname(b["path"].rstrip("/")) if b["path"] else None
-        if a["kind"] == "tox":
-            tree = self.site.trees.get(b["tree"], {})
-            step["repo"] = self.mirror_path(b) if os.path.isdir(self.mirror_path(b)) else planmod.tree_repo(self.site, b["tree"])
-            step["sha"] = b["sha"]
-            step["tox"] = os.path.join(self.site["tools_venv"] or os.path.join(self.site.root, "tools", "venv"), "bin", "tox")
-            slug = re.sub(r"[^\w]+", "_", spec.get("dir", "src/pybind/mgr"))
-            work = os.path.join(self.site.user_dir(a["uid"]), "toxwork", f"{b['tree']}-{slug}")
-            self.mkdir_for(work, a["uid"])
-            step["tox_work"] = work
         if spec.get("script_from_build"):
             sb = self.db.one("SELECT * FROM builds WHERE id=?", spec["script_from_build"])
             if sb and sb["path"]:
