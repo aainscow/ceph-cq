@@ -133,6 +133,10 @@ def ensure_mirror(st, mirror, source):
         rc, _ = st.run(["git", "init", "-q", "--bare", mirror], cwd=os.path.dirname(mirror))
         if rc:
             return "git init of cq's bare repo failed"
+    # submodules: borrow the source's submodule objects too (<alternate>/../modules/<name>), so a new worktree's
+    # `submodule update` fetches refs, not gigabytes
+    for k, v in (("submodule.alternateLocation", "superproject"), ("submodule.alternateErrorStrategy", "info")):
+        subprocess.run(["git", "-C", mirror, "config", k, v], capture_output=True)
     alt = os.path.join(mirror, "objects", "info", "alternates")
     os.makedirs(os.path.dirname(alt), exist_ok=True)
     have = open(alt).read().split() if os.path.exists(alt) else []
