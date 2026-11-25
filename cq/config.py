@@ -22,6 +22,7 @@ DEFAULTS = {
     "port_base": 20000,               # per-attempt port blocks: [port_base, port_base + port_blocks*port_block)
     "port_block": 100,
     "port_blocks": 50,
+    "tools_venv": None,               # tox, pytest, cram for every user; default: <root>/tools/venv
     "noisy_cores": ["ceph-dencoder"],  # recorded, but don't fail a test (readable.sh makes hundreds by design)
     "shares": {},                     # uid or user name -> fair-share weight (default 1)
     "packages": "free",               # free | allowlist | ask (phase 6)

@@ -12,6 +12,7 @@ KINDS = {
     "ctest": {"required": [], "optional": ["regex", "exclude", "jobs", "env"]},
     "gtest": {"required": ["binary"], "optional": ["filter", "args", "repeat", "env"]},
     "standalone": {"required": ["script"], "optional": ["function", "functions", "script_from", "env"]},
+    "tox": {"required": [], "optional": ["dir", "envs", "posargs", "paths", "env"]},
     "vstart": {"required": ["workloads"], "optional": ["mons", "osds", "mgrs", "mdss", "disk", "pools", "commands",
                                                        "options", "retries", "env", "keep_on_fail"]},
 }

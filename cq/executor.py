@@ -307,6 +307,57 @@ def do_standalone(st):
             "failure": fail}
 
 
+def do_tox(st):
+    """tox from a clean `git archive` of the build's commit (never inside a shared source tree: tox writes .tox,
+    coverage files...), with the tox environments kept per user in a work dir so they aren't rebuilt each run.
+    Each failing env and each FAILED/ERROR pytest id is reported, so a diff against base compares them one by one."""
+    s, t = st.s, st.s["test"]
+    d = t.get("dir", "src/pybind/mgr")
+    paths = t.get("paths") or ["src/pybind", "src/python-common", "src/cephadm", "src/ceph-volume", "monitoring",
+                               "qa", "doc", d]
+    paths = sorted(set(paths))
+    tree = os.path.join(st.dir, "src")
+    os.makedirs(tree, exist_ok=True)
+    ls = subprocess.run(["git", "-c", "safe.directory=*", "-C", s["repo"], "ls-tree", "--name-only", s["sha"], *paths],
+                        capture_output=True, text=True).stdout.split()
+    if not ls:
+        return {"status": "error", "summary": f"none of {paths} exist at {s['sha'][:11]}"}
+    rc, _ = st.run(f"git -c safe.directory='*' -C {sh(s['repo'])} archive {s['sha']} {' '.join(sh(p) for p in ls)} "
+                   f"| tar -x -C {sh(tree)}", cwd=st.dir, shell=True, timeout=900)
+    if rc:
+        return {"status": "error", "summary": "git archive failed", "failure": st.tail()}
+    cwd = os.path.join(tree, d)
+    if not os.path.isdir(cwd):
+        return {"status": "error", "summary": f"no directory {d} at {s['sha'][:11]}"}
+    cmd = [s["tox"], "--workdir", s["tox_work"]]
+    envs = t.get("envs")
+    if envs:
+        cmd += ["-e", ",".join(envs) if isinstance(envs, list) else str(envs)]
+    if t.get("posargs"):
+        cmd += ["--", *t["posargs"]]
+    rc, to = st.run(cmd, cwd=cwd, env=dict(t.get("env") or {}, PATH=f"{os.path.dirname(s['tox'])}:{os.environ.get('PATH', '')}"))
+    text = st.text()
+    env_res = dict(re.findall(r"^  ([\w.-]+): (OK|FAIL|SKIP)", text, re.M))
+    ids = sorted(set(re.findall(r"^(?:FAILED|ERROR) ([^\s]+(?:::|\.py)[^\s]*)", text, re.M)))
+    totals = re.findall(r"=+ (?:(\d+) failed, )?(\d+) passed(?:, (\d+) skipped)?.* in [\d.]+s", text)
+    failed_envs = [e for e, r in env_res.items() if r == "FAIL"]
+    counts = {"ran": len(env_res), "passed": sum(1 for r in env_res.values() if r == "OK"), "failed": len(failed_envs),
+              "skipped": sum(1 for r in env_res.values() if r == "SKIP"),
+              "failed_names": [f"env:{e}" for e in failed_envs] + ids[:300],
+              "pytest": [{"failed": int(a or 0), "passed": int(b), "skipped": int(c or 0)} for a, b, c in totals]}
+    shutil.rmtree(tree, ignore_errors=True)
+    if not env_res:
+        return {"status": "timeout" if to else "error", "rc": rc, "summary": "no tox env results", "counts": counts,
+                "failure": st.tail()}
+    summ = " ".join(f"{e}:{r}" for e, r in env_res.items()) + (f"; {len(ids)} failing test ids" if ids else "")
+    fail = None
+    if rc:
+        m = re.search(r"^(?:FAILED|ERROR) |^\S+:\d+:\d+: [A-Z]\d+|error:", text, re.M)
+        fail = section_at(text, m.start(), 30) if m else st.tail()
+    return {"status": "timeout" if to else ("passed" if rc == 0 else "failed"), "rc": rc, "summary": summ,
+            "counts": counts, "failure": fail}
+
+
 def do_vstart(st):
     """A vstart cluster, workloads against it, a crash check after each, teardown. Cluster logs are kept (as
     out-logs.tgz) when anything failed."""
@@ -533,7 +584,7 @@ def section_at(text, pos, n, before=False):
 
 
 KIND_FN = {"build": do_build, "shell": do_shell, "ctest": do_ctest, "gtest": do_gtest, "standalone": do_standalone,
-           "vstart": do_vstart}
+           "vstart": do_vstart, "tox": do_tox}
 
 
 def main(path):

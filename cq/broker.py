@@ -519,6 +519,15 @@ class Broker:
 
     def script_ports(self, b, spec):
         src = os.path.dirname(b["path"].rstrip("/")) if b["path"] else None
+        if a["kind"] == "tox":
+            tree = self.site.trees.get(b["tree"], {})
+            step["repo"] = self.mirror_path(b) if os.path.isdir(self.mirror_path(b)) else planmod.tree_repo(self.site, b["tree"])
+            step["sha"] = b["sha"]
+            step["tox"] = os.path.join(self.site["tools_venv"] or os.path.join(self.site.root, "tools", "venv"), "bin", "tox")
+            slug = re.sub(r"[^\w]+", "_", spec.get("dir", "src/pybind/mgr"))
+            work = os.path.join(self.site.user_dir(a["uid"]), "toxwork", f"{b['tree']}-{slug}")
+            self.mkdir_for(work, a["uid"])
+            step["tox_work"] = work
         if spec.get("script_from_build"):
             sb = self.db.one("SELECT * FROM builds WHERE id=?", spec["script_from_build"])
             if sb and sb["path"]:
@@ -665,6 +674,15 @@ class Broker:
         step = {"kind": a["kind"], "test": spec, "build_dir": bdir, "src_dir": os.path.dirname(bdir.rstrip("/")),
                 "port_base": block, "timeout": int(spec.get("timeout", 3600)), "attempt_id": a["id"],
                 "cluster_ram_dir": self.site["cluster_ram_dir"], "cluster_disk_dir": self.site.cluster_disk_dir}
+        if a["kind"] == "tox":
+            tree = self.site.trees.get(b["tree"], {})
+            step["repo"] = self.mirror_path(b) if os.path.isdir(self.mirror_path(b)) else planmod.tree_repo(self.site, b["tree"])
+            step["sha"] = b["sha"]
+            step["tox"] = os.path.join(self.site["tools_venv"] or os.path.join(self.site.root, "tools", "venv"), "bin", "tox")
+            slug = re.sub(r"[^\w]+", "_", spec.get("dir", "src/pybind/mgr"))
+            work = os.path.join(self.site.user_dir(a["uid"]), "toxwork", f"{b['tree']}-{slug}")
+            self.mkdir_for(work, a["uid"])
+            step["tox_work"] = work
         if spec.get("script_from_build"):
             sb = self.db.one("SELECT * FROM builds WHERE id=?", spec["script_from_build"])
             if not sb or sb["status"] != "ready":
