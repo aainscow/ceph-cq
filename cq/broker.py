@@ -488,6 +488,24 @@ class Broker:
             self.reap()
             self.auto_clean()
             self.dispatch()
+        self.refresh_intake()
+
+    last_intake = 0
+
+    def refresh_intake(self):
+        """Every 6 h, fetch upstream's branches and tags into the shared intake repos (in the background)."""
+        if not self.site.get("intake_repos") or now() - self.last_intake < 6 * 3600:
+            return
+        self.last_intake = now()
+
+        def work():
+            for repo in self.site["intake_repos"]:
+                r = subprocess.run(["git", "-c", "safe.directory=*", "-C", repo, "fetch", "-q", "--prune", "upstream"],
+                                   capture_output=True, text=True, timeout=3600)
+                with self.lock:
+                    self.db.event("host", f"intake {repo}: upstream fetch " + ("ok" if r.returncode == 0 else
+                                  f"FAILED: {r.stderr.strip()[-150:]}"))
+        threading.Thread(target=work, daemon=True).start()
 
     def dispatch(self):
         cap = self.site["max_steps"]

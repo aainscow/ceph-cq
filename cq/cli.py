@@ -82,7 +82,17 @@ def cmd_hello(site, a):
         for p in r["plans"]:
             print(f"  {p['name']} [{p['state']}] " + " ".join(f"{k}:{v}" for k, v in sorted(p["tests"].items())))
         print()
-    print(primer.replace("<NAME>", c["name"]))
+    intake = site.get("intake_repos") or []
+    push = ""
+    if intake:
+        host = socket.gethostname()
+        push = (f"\n## Getting your code here\n\nPush to the shared repo, into your own namespace (cq-in/{c['user']}/...):\n\n"
+                f"    git push --receive-pack='git -c safe.directory={intake[0]} receive-pack' \\\n"
+                f"        ssh://{host}{intake[0]} <branch>:refs/heads/cq-in/{c['user']}/<topic>\n\n"
+                f"Then use `ref: cq-in/{c['user']}/<topic>` in a build. Upstream is there already: `upstream/main`, "
+                "`upstream/<branch>`, and the release tags. (The --receive-pack part is needed because the repo is "
+                "shared: git refuses repos owned by someone else otherwise.)\n")
+    print(primer.replace("<NAME>", c["name"]) + push)
     try:
         ver = subprocess.run(["git", "-c", "safe.directory=*", "-C", os.path.dirname(HERE), "log", "-1",
                               "--format=%h %cd", "--date=short"], capture_output=True, text=True).stdout.strip()
