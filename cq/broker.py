@@ -764,6 +764,112 @@ class Broker:
                          "(p.client_id=? OR e.plan_id IS NULL AND e.uid=?) ORDER BY e.id", since, c["id"], uid)
         return {"events": rows, "now": now()}
 
+    def op_top_data(self, uid, req):
+        """A structured snapshot for cq top: host, running steps, the queue in dispatch order (with why each entry
+        waits and when it should start), plans by chat (other users' as summaries only), recent events."""
+        df = shutil.disk_usage(self.site.disk_path)
+        try:
+            load = os.getloadavg()
+            mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if l.split(":")[0] in
+                   ("MemAvailable", "MemTotal")}
+        except OSError:
+            load, mem = (0, 0, 0), {}
+        v = self.version()
+        t = self.tester()
+        eta = {}
+        try:
+            for e in self.op_eta(uid, {"name": None})["eta"]:
+                eta.setdefault(e["test"], e)
+        except Exception:
+            pass
+        running = []
+        for key, r in self.running.items():
+            if key[0] == "a":
+                a = self.db.one("SELECT a.n, t.name tname, t.kind, p.name pname, c.user, c.name cname FROM attempts a "
+                                "JOIN tests t ON a.test_id=t.id JOIN plans p ON t.plan_id=p.id JOIN clients c ON "
+                                "p.client_id=c.id WHERE a.id=?", key[1])
+                if a:
+                    running.append({"what": f"{a['pname']}/{a['tname']}", "kind": a["kind"], "n": a["n"],
+                                    "chat": f"{a['user']}/{a['cname']}", "since": r["started"], "mine": r["uid"] == uid})
+            else:
+                b = self.db.one("SELECT b.name, b.tree, b.sha, p.name pname, c.user, c.name cname FROM builds b JOIN "
+                                "plans p ON b.plan_id=p.id JOIN clients c ON p.client_id=c.id WHERE b.id=?", key[1])
+                if b:
+                    running.append({"what": f"{b['pname']}/build {b['name']}", "kind": f"build {b['tree']} "
+                                    f"{b['sha'][:9]}", "chat": f"{b['user']}/{b['cname']}", "since": r["started"],
+                                    "mine": r["uid"] == uid})
+        queued = self.db.q(
+            "SELECT a.*, t.priority tprio, t.alone, t.kind, t.plan_id, t.spec tspec, t.name tname, t.stage, p.state pstate, "
+            "p.name pname, c.user, c.name cname FROM attempts a JOIN tests t ON a.test_id=t.id JOIN plans p ON "
+            "t.plan_id=p.id JOIN clients c ON p.client_id=c.id WHERE a.status='queued' AND p.state!='cancelled'")
+        per_uid = {}
+        for r in self.running.values():
+            per_uid[r["uid"]] = per_uid.get(r["uid"], 0) + 1
+        queued.sort(key=lambda a: (a["pstate"] in ("review", "peer-review"),
+                                   per_uid.get(a["uid"], 0) / self.shares(a["uid"]), a["tprio"], a["queued"]))
+        queue = []
+        for a in queued:
+            why = ""
+            if a["pstate"] in ("review", "peer-review"):
+                why = "plan waits for review answers" if a["pstate"] == "review" else "plan waits for its peer reviewer"
+            elif a["build_id"]:
+                b = self.db.one("SELECT status, name FROM builds WHERE id=?", a["build_id"])
+                if b and b["status"] != "ready":
+                    why = f"build {b['name']} {b['status']}"
+            if not why and a["stage"] and a["n"] == 1:
+                earlier = self.db.one("SELECT count(*) n FROM tests WHERE plan_id=? AND stage<? AND base_of IS NULL AND "
+                                      "status IN ('queued','running','pending')", a["plan_id"], a["stage"])["n"]
+                if earlier:
+                    why = f"stage {a['stage']}: earlier stages first"
+            if not why and a["alone"]:
+                why = "alone: waits for the host to empty"
+            if not why and a["summary"] and a["summary"].startswith("waiting:"):
+                why = a["summary"][9:]
+            e = eta.get(a["tname"])
+            queue.append({"what": f"{a['pname']}/{a['tname']}", "kind": a["kind"], "n": a["n"], "prio": a["tprio"],
+                          "chat": f"{a['user']}/{a['cname']}", "why": why, "start": e["start"] if e else None,
+                          "end": e["end"] if e else None, "mine": a["uid"] == uid})
+        plans = []
+        for p in self.db.q("SELECT p.*, c.user, c.name cname FROM plans p JOIN clients c ON p.client_id=c.id WHERE "
+                           "p.state NOT IN ('done','cancelled') OR p.created>? ORDER BY p.id DESC LIMIT 40",
+                           now() - 86400):
+            tests = self.db.q("SELECT * FROM tests WHERE plan_id=? ORDER BY id", p["id"])
+            cnt = {}
+            for x in tests:
+                if not x["base_of"]:
+                    cnt[x["status"]] = cnt.get(x["status"], 0) + 1
+            rv = jload(p["review"], {})
+            item = {"plan": p["name"], "chat": f"{p['user']}/{p['cname']}", "state": p["state"], "prio": p["priority"],
+                    "counts": cnt, "mine": p["uid"] == uid, "goal": p["goal"],
+                    "open_q": len([q for q in rv.get("questions", []) if not rv.get("answers", {}).get(q["id"])])}
+            if p["uid"] == uid:
+                item["tests"] = []
+                for x in tests:
+                    a = self.db.one("SELECT * FROM attempts WHERE test_id=? ORDER BY n DESC LIMIT 1", x["id"])
+                    item["tests"].append({"name": x["name"], "status": x["status"], "kind": x["kind"],
+                                          "base": bool(x["base_of"]), "verdict": self.verdict(x),
+                                          "n": a["n"] if a else 0, "summary": (a or {}).get("summary") or "",
+                                          "dur": (a["ended"] - a["started"]) if a and a["ended"] and a["started"] else None})
+            plans.append(item)
+        chats = []
+        for c in self.db.q("SELECT * FROM clients WHERE uid!=0 ORDER BY last_seen DESC LIMIT 12"):
+            op = self.db.one("SELECT count(*) n FROM plans WHERE client_id=? AND state NOT IN ('done','cancelled')",
+                             c["id"])["n"]
+            unread = self.db.one("SELECT count(*) n FROM messages WHERE to_client=? AND read=0", c["id"])["n"]
+            chats.append({"chat": f"{c['user']}/{c['name']}", "open": op, "unread": unread if c["uid"] == uid else 0,
+                          "role": c.get("role"), "seen": c["last_seen"]})
+        ev = self.db.q("SELECT e.*, p.name pname, c.user, c.name cname FROM events e LEFT JOIN plans p ON e.plan_id=p.id "
+                       "LEFT JOIN clients c ON p.client_id=c.id WHERE e.uid=? OR e.kind IN ('clean','host','feature') "
+                       "ORDER BY e.id DESC LIMIT 30", uid)
+        nf = self.db.one("SELECT count(*) n FROM features WHERE state NOT IN ('done','declined')")["n"]
+        return {"host": socket.gethostname(), "now": now(), "version": v["short"], "mode": "root" if self.root_mode
+                else "shared-identity", "load": load, "ncpu": os.cpu_count(), "mem_avail_gb":
+                mem.get("MemAvailable", 0) / 2**20, "free_gb": df.free / 2**30, "floor_gb": self.site["min_free_gb"],
+                "max_steps": self.site["max_steps"], "running": running, "queue": queue, "plans": plans,
+                "chats": chats, "tester": f"{t['user']}/{t['name']}" if t else None, "features_open": nf,
+                "events": [{"ts": e["ts"], "kind": e["kind"], "text": e["text"], "chat": f"{e['user']}/{e['cname']}"
+                            if e.get("user") else ""} for e in reversed(ev)]}
+
     def op_top(self, uid, req):
         return {"text": self.top_text(uid, req.get("name"), all_=bool(req.get("all")))}
 

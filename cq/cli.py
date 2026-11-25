@@ -362,14 +362,9 @@ def cmd_clean(site, a):
 
 
 def cmd_top(site, a):
-    while True:
-        r = call(site, "top", name=a.name or os.environ.get("CQ_NAME"), all=a.all)
-        if a.once:
-            print(r["text"])
-            return
-        sys.stdout.write("\x1b[H\x1b[2J" + r["text"] + "\n")
-        sys.stdout.flush()
-        time.sleep(a.interval)
+    from . import topui
+    name = a.name or os.environ.get("CQ_NAME")
+    topui.run(lambda: call(site, "top_data", name=name), once=a.once, interval=a.interval, show_all=not a.mine)
 
 
 def cmd_wait(site, a):
@@ -710,8 +705,9 @@ def main(argv=None):
     x.add_argument("--bigger-than", type=float, help="MB")
     x = p("top", cmd_top, "the live view")
     x.add_argument("--once", action="store_true")
-    x.add_argument("--all", action="store_true", help="every chat, not only yours")
-    x.add_argument("--interval", type=float, default=5)
+    x.add_argument("--all", action="store_true", help="(default) every chat")
+    x.add_argument("--mine", action="store_true", help="only your user's plans")
+    x.add_argument("--interval", type=float, default=3)
     x = p("wait", cmd_wait, "block until a plan is done")
     x.add_argument("plan")
     x.add_argument("--timeout", type=int, default=3600)
