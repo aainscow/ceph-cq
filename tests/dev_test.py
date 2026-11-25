@@ -308,6 +308,22 @@ tests:
         check("changed: plan" not in r.stderr, "re-reading a guide clears its notice")
         check("the new thing" in cq("news"), "cq news shows the changelog entries")
 
+        print("cluster log check (feature #2), as functions")
+        sys.path.insert(0, REPO)
+        from cq import executor as ex
+        cl = os.path.join(work, "cluster.mon.a.log")
+        with open(cl, "w") as f:
+            f.write("2026 mon.a [INF] fine\n2026 osd.3 [ERR] 1.2 shard 3 soid 1:abc : candidate had a read error\n"
+                    "2026 mon.a [WRN] Health check failed: 1 osds down (OSD_DOWN)\n2026 mon.a [WRN] something unexpected\n")
+        suite = os.path.join(work, "suite.yaml")
+        with open(suite, "w") as f:
+            f.write("overrides:\n  ceph:\n    log-ignorelist:\n      - candidate had a read error\n")
+        pats = ex.ignorelist({"log_ignorelist": [r"\(OSD_DOWN\)"], "log_ignorelist_from": [suite]}, [])
+        bad = ex.cluster_log_problems([cl], pats)
+        check(len(bad) == 1 and "something unexpected" in bad[0],
+              "the ignorelist (the test's and a suite's overrides) hides the expected [ERR]/[WRN], not the others")
+        check(len(ex.cluster_log_problems([cl], [])) == 3, "without an ignorelist every [ERR]/[WRN] counts")
+
         print("holds, cleanup, cancel, rename")
         cq("hold", "p1", "bad", "--for", "1d", "--why", "test")
         r = json.loads(cq("--json", "clean", "logs", "--plan", "p1"))

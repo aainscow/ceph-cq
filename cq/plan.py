@@ -13,9 +13,11 @@ KINDS = {
     "gtest": {"required": ["binary"], "optional": ["filter", "args", "repeat", "env"]},
     "standalone": {"required": ["script"], "optional": ["function", "functions", "script_from", "env", "disk"]},
     "tox": {"required": [], "optional": ["dir", "envs", "posargs", "paths", "env"]},
-    "kvm": {"required": ["cmd"], "optional": ["env", "cleanup", "harness_ref", "harness_base"]},
+    "kvm": {"required": ["cmd"], "optional": ["env", "cleanup", "harness_ref", "harness_base", "kernel", "cluster_log",
+                                              "cluster_log_check", "log_ignorelist", "log_ignorelist_from"]},
     "vstart": {"required": ["workloads"], "optional": ["mons", "osds", "mgrs", "mdss", "disk", "pools", "commands",
-                                                       "options", "retries", "env", "keep_on_fail"]},
+                                                       "options", "retries", "env", "keep_on_fail",
+                                                       "cluster_log_check", "log_ignorelist", "log_ignorelist_from"]},
 }
 WORKLOADS = {"gtest": ["binary"], "io_sequence": [], "shell": ["cmd"]}
 COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority", "why"]
@@ -115,6 +117,11 @@ def validate(spec):
                 for r in WORKLOADS[wt]:
                     if r not in w:
                         raise PlanError(f"test {tname!r} workload {i} ({wt}) needs {r!r}")
+        if t.get("kernel") and t.get("kernel") not in spec["builds"]:
+            raise PlanError(f"test {tname!r}: kernel {t['kernel']!r} is not a build (a build of a kernel tree)")
+        if kind == "kvm" and t.get("cluster_log_check") and not t.get("cluster_log"):
+            raise PlanError(f"test {tname!r}: cluster_log_check on a kvm test needs cluster_log: [<glob>] (where the "
+                            "rig's cluster writes its cluster log, e.g. $CHAOS_DIR/out/cluster.mon.*.log)")
         sf = t.get("script_from")
         if sf and sf not in spec["builds"]:
             raise PlanError(f"test {tname!r}: script_from {sf!r} is not a build")
@@ -207,6 +214,8 @@ def load_into_db(db, site, client, spec, priority=2):
 def add_test(db, pid, name, t, builds, priority, now):
     if t.get("script_from"):
         t = dict(t, script_from_build=builds[t["script_from"]])
+    if t.get("kernel"):
+        t = dict(t, kernel_build=builds[t["kernel"]])
     bid = builds.get(t.get("build")) if t.get("build") else None
     tid = db.x("INSERT INTO tests(plan_id, name, kind, spec, build_id, expect, compare_with, status, priority, "
                "created, alone) VALUES (?,?,?,?,?,?,?,?,?,?,?)",

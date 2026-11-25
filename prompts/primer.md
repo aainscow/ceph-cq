@@ -98,6 +98,28 @@ not. The user reads your answers.
   - `harness_ref`: its diff against the rig's base is applied for the step and reverted after.
   - `cleanup`: runs after a cancel or a timeout.
   - No build is needed: give `build:` only if the rig needs your Ceph build (as `$CEPH_BIN`/`$CEPH_BUILD`).
+  - **The kernel under test is its own input**, like teuthology's `-k` beside `--sha1`. Build a kernel from a
+    branch of a kernel tree (site trees with `kernel: true`, e.g. `linux`) and name it in the test:
+
+    ```yaml
+    builds:
+      kfix:  {tree: linux, ref: wip-my-fix, flavour: debug}     # or plain; built once per commit, then reused
+      ceph:  {tree: main, ref: upstream/main}
+    tests:
+      krbd:  {kind: kvm, kernel: kfix, build: ceph, cmd: 'chaos/runU.sh'}   # the rig gets K=<the kernel's id>
+    ```
+
+    To iterate on a kernel fix, push it and `cq rebuild <plan> kfix --ref <new sha>`. That rebuilds only the
+    kernel and re-runs the kvm tests against the same Ceph build.
+- **The cluster log check** (teuthology's end-of-run check), on `vstart` and `kvm` tests: a test fails on any
+  `[ERR]`/`[WRN]`/`[SEC]` line in the cluster log that the ignorelist doesn't cover.
+
+  ```yaml
+  cluster_log_check: true
+  log_ignorelist: ['\(OSD_DOWN\)', 'candidate had a read error']
+  log_ignorelist_from: [qa/suites/krbd/direct-read-errors/conf.yaml]    # a suite's overrides: ceph: log-ignorelist
+  cluster_log: ['$CHAOS_DIR/out/cluster.mon.*.log']                       # kvm only: where the rig's cluster logs
+  ```
 - **`shell` and `kvm` tests need no build.**
 - **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
   `known-fail`. The site has its own list too.

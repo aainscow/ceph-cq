@@ -862,7 +862,12 @@ class Broker:
                        "LEFT JOIN clients c ON p.client_id=c.id WHERE e.uid=? OR e.kind IN ('clean','host','feature') "
                        "ORDER BY e.id DESC LIMIT 30", uid)
         nf = self.db.one("SELECT count(*) n FROM features WHERE state NOT IN ('done','declined')")["n"]
-        return {"host": socket.gethostname(), "now": now(), "version": v["short"], "mode": "root" if self.root_mode
+        feats = [{"id": f["id"], "title": f["title"], "state": f["state"], "chat": f"{f['user']}/{f['cname']}",
+                  "ts": f["ts"], "updated": f["updated"]}
+                 for f in self.db.q("SELECT f.*, c.user, c.name cname FROM features f JOIN clients c ON "
+                                    "f.client_id=c.id WHERE f.state NOT IN ('done','declined') OR f.updated>? "
+                                    "ORDER BY f.id", now() - 86400)]
+        return {"features": feats, "host": socket.gethostname(), "now": now(), "version": v["short"], "mode": "root" if self.root_mode
                 else "shared-identity", "load": load, "ncpu": os.cpu_count(), "mem_avail_gb":
                 mem.get("MemAvailable", 0) / 2**20, "free_gb": df.free / 2**30, "floor_gb": self.site["min_free_gb"],
                 "max_steps": self.site["max_steps"], "running": running, "queue": queue, "plans": plans,
@@ -1195,6 +1200,16 @@ class Broker:
                 return
             if any(r.get("test_kind") == "kvm" for r in self.running.values()):
                 return                       # one rig step at a time
+            if spec.get("kernel_build"):
+                kb = self.db.one("SELECT * FROM builds WHERE id=?", spec["kernel_build"])
+                if kb["status"] == "failed":
+                    self.finish_attempt(a["id"], {"status": "blocked", "summary": f"kernel build {kb['name']} failed: "
+                                                  f"{kb['summary'] or ''}"[:200]})
+                    return
+                if kb["status"] != "ready":
+                    if kb["status"] == "pending" and builds_running < self.site["max_builds"]:
+                        self.start_build(kb)
+                    return
         if a["build_id"] is None:
             if a["alone"] and self.running:
                 return "stop"
@@ -1393,10 +1408,13 @@ class Broker:
         same = self.db.one("SELECT * FROM builds WHERE tree=? AND sha=? AND flavour=? AND status='ready' AND deleted=0 "
                            "AND path IS NOT NULL AND (uid=? OR shared=1) AND id!=?", b["tree"], b["sha"], b["flavour"],
                            b["uid"], b["id"])
-        if same and os.path.exists(same["path"]):
+        if same and (os.path.exists(same["path"]) or (tree.get("kernel") and os.path.isdir(
+                os.path.join((self.site.get("kvm") or {}).get("kernels", "/kport/kernels"), same["path"])))):
             self.db.x("UPDATE builds SET status='ready', path=?, summary=?, built=? WHERE id=?", same["path"],
                       f"reused {same['path']}", now(), b["id"])
             return False
+        if tree.get("kernel"):
+            return self.start_kernel_build(b, tree)
         if tree.get("external_build"):
             path = tree["external_build"]
             top = None
@@ -1451,6 +1469,37 @@ class Broker:
                       b["id"])
         return True
 
+    def kernel_id(self, b):
+        return f"cq-{b['tree']}-{b['sha'][:12]}-{b['flavour'] if b['flavour'] != 'default' else 'debug'}"
+
+    def start_kernel_build(self, b, tree):
+        """Kernels are built as root with the rig's kbuild.sh (sudo users only, like kvm steps), one at a time."""
+        why = self.kvm_refusal(b["uid"])
+        if why:
+            self.db.x("UPDATE builds SET status='failed', summary=? WHERE id=?", why, b["id"])
+            return False
+        top = os.path.join(self.site.builds_dir(b["uid"]), f"kernel-{b['tree']}-{b['sha'][:12]}")
+        ldir = self.build_log_dir(b)
+        self.mkdir_for(ldir, b["uid"])
+        kid = self.kernel_id(b)
+        step = {"kind": "kbuild", "tree": b["tree"], "tree_cfg": tree, "sha": b["sha"], "build_path": top,
+                "mirror": self.mirror_path(b), "kvm": self.site["kvm"], "kernel_id": kid,
+                "flavour": b["flavour"] if b["flavour"] != "default" else "debug",
+                "jobs": self.site["max_build_jobs"], "timeout": 4 * 3600}
+        sp = os.path.join(ldir, "step.json")
+        for f in ("step.log", "result.json"):
+            try:
+                os.remove(os.path.join(ldir, f))
+            except OSError:
+                pass
+        with open(sp, "w") as f:
+            json.dump(step, f)
+        self.db.x("UPDATE builds SET status='building', path=? WHERE id=?", kid, b["id"])
+        self.spawn(b["uid"], sp, ("b", b["id"]), "build", None, [], as_root=True)
+        self.db.event("build", f"building kernel {b['name']} ({b['tree']} {b['sha'][:11]}) as {kid}", uid=b["uid"],
+                      plan_id=b["plan_id"])
+        return True
+
     def build_log_dir(self, b):
         return os.path.join(self.site.runs_dir(b["uid"]), f"plan-{b['plan_id']}", f"build-{b['name']}")
 
@@ -1477,6 +1526,9 @@ class Broker:
                 "cluster_ram_dir": self.site["cluster_ram_dir"], "cluster_disk_dir": self.site.cluster_disk_dir}
         if a["kind"] == "kvm":
             step["kvm"] = self.site["kvm"]
+            if spec.get("kernel_build"):
+                kb = self.db.one("SELECT * FROM builds WHERE id=?", spec["kernel_build"])
+                step["kernel_id"] = kb["path"]
         if a["kind"] == "tox":
             tree = self.site.trees.get(b["tree"], {})
             step["repo"] = self.mirror_path(b) if os.path.isdir(self.mirror_path(b)) else planmod.tree_repo(self.site, b["tree"])
@@ -1706,6 +1758,8 @@ class Broker:
             tree = self.site.trees.get(b["tree"], {})
             if tree.get("external_build") and b["path"] == tree["external_build"]:
                 continue        # never delete an external tree
+            if tree.get("kernel"):
+                continue        # a registered rig kernel (/kport/kernels/<id>): the rig manages those
             # a path shared by several build rows: every one of them must be free
             others = self.db.q("SELECT * FROM builds WHERE path=? AND deleted=0 AND id!=?", b["path"], b["id"])
             if any(o["hold_until"] > now() or self.build_refs(o["id"]) for o in others):

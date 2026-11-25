@@ -151,6 +151,75 @@ def ensure_mirror(st, mirror, source):
     return None
 
 
+def do_kbuild(st):
+    """A kernel for the KVM rig, from a ref of a kernel tree (site trees with kernel: true), with the rig's own
+    kbuild.sh: configured, built, its modules installed and registered as /kport/kernels/<id>, where the rig's
+    scripts find it by K=<id>. The id names the commit and the flavour, so a kernel built once is reused."""
+    s = st.s
+    tree, rig = s["tree_cfg"], s["kvm"]
+    kid = s["kernel_id"]
+    kdir = os.path.join(rig.get("kernels", "/kport/kernels"), kid)
+    if os.path.isdir(kdir) and os.listdir(kdir):
+        return {"status": "passed", "summary": f"kernel {kid} already built ({kdir})", "path": kid}
+    top = s["build_path"]
+    src = os.path.join(top, "src")
+    if not os.path.exists(os.path.join(src, ".git")):
+        os.makedirs(top, exist_ok=True)
+        err = ensure_mirror(st, s["mirror"], tree["repo"])
+        if err:
+            return {"status": "error", "summary": err, "failure": st.tail()}
+        st.run(["git", "-c", "safe.directory=*", "-C", s["mirror"], "worktree", "prune"], cwd=top)
+        rc, _ = st.run(["git", "-c", "safe.directory=*", "-C", s["mirror"], "worktree", "add", "--detach", src,
+                        s["sha"]], cwd=top)
+        if rc:
+            return {"status": "error", "summary": "git worktree add failed", "failure": st.tail()}
+    rc, to = st.run(["bash", os.path.join(rig["harness"], "kbuild.sh"), kid, src, s.get("flavour") or "debug"],
+                    cwd=rig["harness"], env={"KJ": str(s.get("jobs", 20))}, timeout=4 * 3600)
+    if rc == 0 and os.path.isdir(kdir):
+        # the worktree's object of interest is the registered kernel; the source tree can go
+        shutil.rmtree(src, ignore_errors=True)
+        subprocess.run(["git", "-c", "safe.directory=*", "-C", s["mirror"], "worktree", "prune"], capture_output=True)
+        return {"status": "passed", "summary": f"kernel {kid} built and registered", "path": kid}
+    return {"status": "timeout" if to else "failed", "summary": f"kbuild.sh rc={rc}", "failure": excerpt_build(st.text())}
+
+
+# ---- the end-of-run cluster log check (teuthology's), with an ignorelist
+def ignorelist(t, roots):
+    """The test's log_ignorelist, plus overrides: ceph: log-ignorelist (or log-whitelist) from suite YAML files."""
+    import yaml as _y
+    pats = list(t.get("log_ignorelist") or [])
+    for f in t.get("log_ignorelist_from") or []:
+        path = f if os.path.isabs(f) else next((os.path.join(r, f) for r in roots if r and os.path.exists(os.path.join(r, f))), f)
+        try:
+            for doc in _y.safe_load_all(open(path)):
+                ceph = ((doc or {}).get("overrides") or {}).get("ceph") or {}
+                pats += ceph.get("log-ignorelist") or ceph.get("log-whitelist") or []
+        except (OSError, _y.YAMLError) as e:
+            raise RuntimeError(f"log_ignorelist_from {f}: {e}")
+    return pats
+
+
+def cluster_log_problems(globs, pats, since=0):
+    """[ERR]/[WRN]/[SEC] lines in the cluster logs that no ignorelist pattern matches (teuthology's end-of-run
+    check). Lines are matched as teuthology does: a pattern anywhere in the line."""
+    import glob as _g
+    import re as _re
+    rx = [_re.compile(p) for p in pats]
+    bad = []
+    for g in globs:
+        for f in sorted(_g.glob(g)):
+            try:
+                for line in open(f, errors="replace"):
+                    if not _re.search(r"\[(ERR|WRN|SEC)\]", line):
+                        continue
+                    if any(r.search(line) for r in rx):
+                        continue
+                    bad.append(f"{os.path.basename(f)}: {line.strip()[:240]}")
+            except OSError:
+                continue
+    return bad
+
+
 def configure(st, bdir, src, tree, env):
     os.makedirs(bdir, exist_ok=True)
     args = ["cmake", "-G", "Ninja", "-S", src, "-B", bdir, *tree.get("cmake_args", [])]
@@ -373,6 +442,10 @@ def do_kvm(st):
     env = {k: str(v) for k, v in (t.get("env") or {}).items()}
     if s.get("build_dir"):
         env.setdefault("CEPH_BUILD", s["build_dir"])
+        env.setdefault("CEPH_BIN", os.path.join(s["build_dir"], "bin"))
+    if s.get("kernel_id"):
+        env["K"] = s["kernel_id"]                    # the rig's scripts boot the kernel named by K
+        st.say(f"kernel under test: K={s['kernel_id']}")
     patch = None
     if t.get("harness_ref"):
         base = t.get("harness_base") or rig.get("harness_base", "HEAD")
@@ -413,8 +486,28 @@ def do_kvm(st):
     tail = [l for l in st.text().splitlines() if not l.startswith("### ")][-6:]
     verdict = [l for l in tail if re.search(r"PASS|FAIL|passed|FAILED|RESULT", l)]
     status = "cancelled" if stopped["sig"] else ("timeout" if to else ("passed" if rc == 0 else "failed"))
-    return {"status": status, "rc": rc, "summary": f"rc={rc} | " + " / ".join(l[:140] for l in (verdict or tail[-2:])),
-            "failure": None if rc == 0 else st.tail()}
+    summary = f"rc={rc} | " + " / ".join(l[:140] for l in (verdict or tail[-2:]))
+    failure = None if rc == 0 else st.tail()
+    if t.get("cluster_log") and status in ("passed", "failed"):
+        # where the rig's cluster writes its cluster log differs per command: the test names it (env expanded)
+        globs = [re.sub(r"\$\{?(\w+)\}?", lambda m: env.get(m.group(1), os.environ.get(m.group(1), "")), g)
+                 for g in t["cluster_log"]]
+        try:
+            pats = ignorelist(t, [hdir, s.get("src_dir")])
+            bad = cluster_log_problems(globs, pats)
+        except RuntimeError as e:
+            bad, pats = [str(e)], []
+        st.say(f"cluster log check ({', '.join(globs)}): {len(bad)} unexpected [ERR]/[WRN] line(s), "
+               f"{len(pats)} ignorelist patterns")
+        for l in bad[:30]:
+            st.log.write(f"  {l}\n")
+        if bad:
+            status = "failed"
+            summary += f"; cluster log: {len(bad)} unexpected [ERR]/[WRN]: {bad[0][:120]}"
+            failure = "\n".join(bad[:30])
+        else:
+            summary += "; cluster log clean"
+    return {"status": status, "rc": rc, "summary": summary, "failure": failure}
 
 
 def do_tox(st):
@@ -578,6 +671,19 @@ def do_vstart(st):
                 summ += f"; {crash}"
             rows.append({"name": wname, "ok": ok, "timeout": to, "summary": summ, "seconds": int(time.time() - tw),
                          "log_from": mark})
+        if t.get("cluster_log_check") or t.get("log_ignorelist") or t.get("log_ignorelist_from"):
+            pats = []
+            try:
+                pats = ignorelist(t, [s.get("src_dir")])
+                bad = cluster_log_problems([os.path.join(D, "out", "cluster.mon.*.log")], pats)
+            except RuntimeError as e:
+                bad = [str(e)]
+            st.say(f"cluster log check: {len(bad)} unexpected [ERR]/[WRN] line(s) ({len(pats)} ignorelist patterns)")
+            for l in bad[:30]:
+                st.log.write(f"  {l}\n")
+            rows.append({"name": "cluster log check", "ok": not bad, "timeout": False, "seconds": 0,
+                         "summary": f"{len(bad)} unexpected [ERR]/[WRN]" + (f": {bad[0][:120]}" if bad else ""),
+                         "log_from": len(st.text())})
         end_mark = len(st.text())
         for j, r in enumerate(rows):          # each workload's own part of the log, for its failure excerpt
             r["log_to"] = rows[j + 1]["log_from"] if j + 1 < len(rows) else end_mark
@@ -695,7 +801,7 @@ def section_at(text, pos, n, before=False):
 
 
 KIND_FN = {"build": do_build, "shell": do_shell, "ctest": do_ctest, "gtest": do_gtest, "standalone": do_standalone,
-           "vstart": do_vstart, "tox": do_tox, "kvm": do_kvm}
+           "vstart": do_vstart, "tox": do_tox, "kvm": do_kvm, "kbuild": do_kbuild}
 
 
 def main(path):

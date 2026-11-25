@@ -87,6 +87,14 @@ def render(snap, width, sel, show_all=True):
     if len(snap["queue"]) > 25:
         add(f"            ... {len(snap['queue']) - 25} more", "dim")
     add("")
+    feats = snap.get("features") or []
+    if feats:
+        add(f" FEATURE REQUESTS ({len(feats)})   {'#':>3}  {'from':28} {'state':12} title", "head")
+        fstyle = {"requested": "warn", "approved": "head", "in-progress": "warn", "done": "ok", "declined": "dim"}
+        for f in feats:
+            segs((f"            {f['id']:>3}  ", ""), (f"{f['chat'][:28]:28} ", chat_style(f["chat"], order)),
+                 (f"{f['state'][:12]:12} ", fstyle.get(f["state"], "")), (f["title"][:W], ""))
+        add("")
     plans = [p for p in snap["plans"] if show_all or p["mine"]]
     add(f" PLANS ({len(plans)})   {'chat':28} {'plan':30} {'state':12} p  tests", "head")
     sel = max(0, min(sel, len(plans) - 1)) if plans else 0

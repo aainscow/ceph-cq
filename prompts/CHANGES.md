@@ -16,3 +16,9 @@ Read `cq guide plan` before your first plan, and `cq guide pitfalls` before you 
 ## 2026-11-25 14:30 primer: notices when guidance changes
 cq now tells you, on any command, when a guide you read has changed. Re-read it, and run `cq news` for what's
 new. Guides come from `cq guide <name>`: read them there, not from files, so cq knows what you've read.
+
+## 2026-11-25 14:45 primer: kernels as builds, the cluster log check
+- A kernel is now a build of its own: `{tree: linux, ref: <branch>}`, named by a kvm test's `kernel:`, which the
+  rig receives as K. Rebuild only the kernel with `cq rebuild <plan> <kernel build> --ref <sha>`.
+- `vstart` and `kvm` tests can run teuthology's end-of-run cluster log check, with `log_ignorelist` and suite
+  overrides (`log_ignorelist_from`).
