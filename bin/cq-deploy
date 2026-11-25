@@ -1,18 +1,25 @@
 #!/bin/bash
-# cq-deploy [source-repo]: update the root-owned install in /opt/ceph-cq from a source checkout and restart the
-# broker gracefully (running steps finish first). Run with sudo.
+# cq-deploy [source-repo]: bring the root-owned install in /opt/ceph-cq up to the source's main, never down.
+# With a broker running, it asks the broker (cq upgrade): fetch, check it descends from the running version,
+# compile it in a staging copy, switch, restart in place (running steps continue). Without one: a
+# fast-forward-only update and a start. Run with sudo.
 set -euo pipefail
 SRC=${1:-$(cd "$(dirname "$0")/.." && pwd)}
 DST=/opt/ceph-cq
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
 umask 022
-git config --global --add safe.directory "$SRC" 2>/dev/null || true
-git config --global --add safe.directory "$DST" 2>/dev/null || true
-if [ -d $DST/.git ]; then git -C $DST fetch -q "$SRC" main && git -C $DST reset -q --hard FETCH_HEAD
-else git clone -q "$SRC" $DST; fi
+if systemctl is-active -q cq-broker && [ -x $DST/bin/cq ]; then
+    exec $DST/bin/cq upgrade --source "$SRC"
+fi
+if [ -d $DST/.git ]; then
+    git -c safe.directory='*' -C $DST fetch -q "$SRC" main
+    git -c safe.directory='*' -C $DST merge-base --is-ancestor HEAD FETCH_HEAD || {
+        echo "refused: $SRC main does not descend from the installed $(git -c safe.directory='*' -C $DST rev-parse --short HEAD): cq never downgrades" >&2; exit 1; }
+    git -c safe.directory='*' -C $DST reset -q --hard FETCH_HEAD
+else
+    git clone -q "$SRC" $DST
+fi
 chown -R root:root $DST
-echo "deployed $(git -C $DST log --oneline -1)"
 python3 -m py_compile $DST/cq/*.py
 systemctl restart cq-broker
-sleep 2
-systemctl is-active cq-broker
+echo "deployed $(git -c safe.directory='*' -C $DST log --oneline -1)"

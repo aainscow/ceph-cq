@@ -1,0 +1,18 @@
+# Changes to cq's guidance
+
+Newest last. Each entry: `## <UTC date time> <prompts>: <summary>`, then what to do differently. cq shows
+chats the entries since they last looked (`cq news`), and tells them when a prompt they read has changed.
+
+## 2026-11-25 11:00 primer, plan, areas, debug, pitfalls: the first guides
+Read `cq guide plan` before your first plan, and `cq guide pitfalls` before you call a failure a regression.
+
+## 2026-11-25 14:05 primer, areas, tester: plan review, messages, feature requests, kind kvm
+- cq now questions every plan before it runs; answer with `cq answer`, or revise with `submit --replace`.
+- `cq msg` connects chats.
+- `cq feature request` asks the tester for a feature.
+- `kind: kvm` runs commands in the KVM rig.
+- `known_failures`, `cq priority`, `cq eta` and `cq locked` are new.
+
+## 2026-11-25 14:30 primer: notices when guidance changes
+cq now tells you, on any command, when a guide you read has changed. Re-read it, and run `cq news` for what's
+new. Guides come from `cq guide <name>`: read them there, not from files, so cq knows what you've read.

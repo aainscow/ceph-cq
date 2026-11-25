@@ -32,6 +32,9 @@ def call(site, op, **kw):
             break
         data += chunk
     rep = json.loads(data or b'{"ok": false, "error": "no reply"}')
+    if rep.get("notice") and not getattr(call, "noticed", False):
+        call.noticed = True                       # once per command
+        print("\n" + rep["notice"] + "\n", file=sys.stderr)
     if not rep.get("ok"):
         die(rep.get("error", "error"))
     return rep
@@ -70,10 +73,11 @@ def cmd_hello(site, a):
     if a.json:
         return out(a, r)
     c = r["client"]
-    primer = open(os.path.join(PROMPTS, "primer.md")).read() if os.path.exists(os.path.join(PROMPTS, "primer.md")) else ""
+    primer = r.get("primer") or ""
     print(f"You are {c['name']!r} (user {c['user']}). That is the name the user sees next to your work in "
           f"`cq top`. If your chat is renamed, run: cq hello --name \"<new name>\" --was \"{c['name']}\"\n")
-    print(f"Mode: {r['mode']}. Trees: " + ", ".join(f"{k} ({v['toolchain']}{', external' if v['external'] else ''})"
+    v = r.get("version") or {}
+    print(f"cq {v.get('short', '?')} ({time.strftime('%Y-%m-%d', time.gmtime(v.get('time', 0)))}). Mode: {r['mode']}. Trees: " + ", ".join(f"{k} ({v['toolchain']}{', external' if v['external'] else ''})"
                                                    for k, v in r["site"]["trees"].items()))
     print(f"Egress: {r['site']['egress']}. Packages: {r['site']['packages']}. Log holds: up to "
           f"{r['site']['hold_max_days']} days.\n")
@@ -398,13 +402,23 @@ def cmd_pkg(site, a):
 
 
 def cmd_guide(site, a):
-    topics = sorted(f[6:-3] for f in os.listdir(PROMPTS) if f.startswith("guide-") and f.endswith(".md"))
+    """Guides come from the broker (the deployed version), which records that you read them, so it can tell you
+    when they change."""
+    r = call(site, "guide", name=a.name or os.environ.get("CQ_NAME"), topic=a.topic)
     if not a.topic:
-        print("guides: " + ", ".join(topics) + "\n  cq guide <topic>")
+        print("guides: " + ", ".join(r["topics"]) + "\n  cq guide <topic>      cq news: what changed lately")
         return
-    if a.topic not in topics:
-        die(f"no guide {a.topic!r}; there are: {', '.join(topics)}")
-    print(open(os.path.join(PROMPTS, f"guide-{a.topic}.md")).read())
+    print(r["text"])
+
+
+def cmd_news(site, a):
+    r = call(site, "news", name=name_of(a), all=a.all)
+    if a.json:
+        return out(a, r)
+    if not r["changes"]:
+        print("no changes to cq's guidance since you last looked (cq news --all for the whole history)")
+    for e in r["changes"]:
+        print(f"## {time.strftime('%Y-%m-%d %H:%M', time.gmtime(e['ts']))} {e['head']}\n{e['body']}\n")
 
 
 def cmd_answer(site, a):
@@ -526,6 +540,25 @@ def cmd_locked(site, a):
 
 def shq(x):
     return x if re.fullmatch(r"[\w@%+=:,./-]+", x) else "'" + x.replace("'", "'\\''") + "'"
+
+
+def cmd_version(site, a):
+    r = call(site, "version", name=a.name or os.environ.get("CQ_NAME"))
+    v = r["version"]
+    out(a, r, f"cq {v['short']} ({time.strftime('%Y-%m-%d %H:%M', time.gmtime(v['time']))} UTC): {v['subject']}\n"
+              f"source: {r.get('source') or '(none set: upgrades need --source)'}")
+
+
+def cmd_upgrade(site, a):
+    r = call(site, "upgrade", name=a.name or os.environ.get("CQ_NAME"), source=a.source, ref=a.ref)
+    if r["result"] == "upgraded":
+        print(f"upgraded {r['from']} -> {r['version']}; the broker is restarting in place (running steps continue):")
+        for l in r["commits"]:
+            print(f"  {l}")
+    elif r["result"] == "current":
+        print(f"already the latest ({r['version']})")
+    else:
+        die(f"refused: {r['why']}")
 
 
 def cmd_setup(site, a):
@@ -688,8 +721,14 @@ def main(argv=None):
     x.add_argument("action", choices=["install", "history"])
     x.add_argument("packages", nargs="*")
     x.add_argument("--why")
-    x = p("guide", cmd_guide, "the guides: plan, areas, debug, pitfalls")
+    x = p("guide", cmd_guide, "the guides: plan, areas, debug, pitfalls, tester")
     x.add_argument("topic", nargs="?")
+    x = p("news", cmd_news, "what changed in cq's guidance since you last looked")
+    x.add_argument("--all", action="store_true")
+    p("version", cmd_version, "the broker's version")
+    x = p("upgrade", cmd_upgrade, "upgrade the broker to a newer version (never older) and restart it in place")
+    x.add_argument("--source", help="a git URL or repo path (default: the site's upgrade_source)")
+    x.add_argument("--ref", default="main")
     x = p("setup", cmd_setup, "set this host up for cq, or check it")
     x.add_argument("--root")
     x.add_argument("--install-service", action="store_true", help="install and start the root cq-broker unit")

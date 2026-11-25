@@ -25,3 +25,11 @@ again after a break.
 5. `cq feature done <id> --note "<what to run to use it>"`. The requester gets the note.
 
 Along the way, `cq feature note <id> --note "..."` keeps the requester posted.
+
+## When you change a guide (prompts/*)
+
+Add an entry to `prompts/CHANGES.md`: `## <UTC date time> <prompts>: <summary>`, then what chats should now do
+differently. After a deploy:
+- the broker messages every chat that had read a changed guide;
+- each chat sees a notice on its next command until it re-reads the guide;
+- `cq news` shows them your entry.

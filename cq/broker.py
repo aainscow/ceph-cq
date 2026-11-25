@@ -45,6 +45,7 @@ class Broker:
     def __init__(self, site):
         self.site = site
         self.root_mode = os.geteuid() == 0
+        self.PROMPTS = site.get("prompts_dir") or os.path.join(os.path.dirname(HERE), "prompts")
         os.umask(0o022)        # don't inherit sudo's 077: users must reach the socket and their own dirs
         for d, mode in ((site.root, 0o755), (os.path.join(site.root, "users"), 0o755),
                         (os.path.join(site.root, "shared"), 0o755), (site.shared_builds_dir(), 0o2777)):
@@ -75,6 +76,10 @@ class Broker:
         self.lock = threading.RLock()
         self.stop = False
         self.readopt()
+        try:
+            self.broadcast_prompt_changes()
+        except Exception:
+            traceback.print_exc()
 
     def readopt(self):
         """Steps a previous broker started. In root mode each runs in its own systemd unit, which outlives the
@@ -109,6 +114,120 @@ class Broker:
                 self.db.x("UPDATE attempts SET status='queued', started=NULL WHERE id=?", r["id"])
             else:
                 self.db.x("UPDATE builds SET status='pending' WHERE id=?", r["id"])
+
+    # ------------------------------------------------------------------ prompts: versions and notices
+    _pv = {"t": 0, "v": {}}
+
+    def prompt_versions(self):
+        """name -> short content hash, for every prompt (primer, guide-*, areas). Re-read at most every 10 s."""
+        if now() - self._pv["t"] > 10:
+            import hashlib
+            v = {}
+            for f in sorted(os.listdir(self.PROMPTS)):
+                if f.endswith((".md", ".yaml")) and f != "CHANGES.md":
+                    name = f.rsplit(".", 1)[0]
+                    name = name[6:] if name.startswith("guide-") else name
+                    v[name] = hashlib.sha256(open(os.path.join(self.PROMPTS, f), "rb").read()).hexdigest()[:12]
+            self._pv = {"t": now(), "v": v}
+        return self._pv["v"]
+
+    def mark_seen(self, c, names):
+        seen = jload(c.get("seen"), {}) or {}
+        v = self.prompt_versions()
+        for n in names:
+            if n in v:
+                seen[n] = v[n]
+        seen["_all"] = sorted(v)                     # the prompts that existed when it last looked
+        self.db.x("UPDATE clients SET seen=? WHERE id=?", jdump(seen), c["id"])
+
+    def changes(self, since):
+        """CHANGES.md entries ('## YYYY-MM-DD HH:MM <prompts>: summary', then lines) newer than `since`."""
+        out = []
+        try:
+            text = open(os.path.join(self.PROMPTS, "CHANGES.md")).read()
+        except OSError:
+            return out
+        for block in re.split(r"(?m)^## ", text)[1:]:
+            head, _, body = block.partition("\n")
+            m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d)\s+(.*)", head)
+            if not m:
+                continue
+            t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M")) - time.timezone
+            if t > since:
+                out.append({"ts": t, "head": m.group(2).strip(), "body": body.strip()})
+        return out
+
+    def notice(self, uid, name):
+        """What a chat should re-read: prompts it read that changed since, and prompts that are new to it."""
+        if not name:
+            return None
+        c = self.db.one("SELECT * FROM clients WHERE uid=? AND name=?", uid, name)
+        if not c or not c.get("seen"):
+            return None
+        seen = jload(c["seen"], {})
+        v = self.prompt_versions()
+        changed = [n for n in v if n in seen and n != "_all" and seen[n] != v[n]]
+        new = [n for n in v if n not in (seen.get("_all") or []) and n not in seen]
+        if not changed and not new:
+            return None
+        how = {"primer": "cq hello --name ...", "areas": "cq guide areas"}
+        lines = ["cq's guidance changed since you last read it; re-read what you use, and adopt the new behaviour:"]
+        for n in changed:
+            lines.append(f"  changed: {n}  ({how.get(n, f'cq guide {n}')})")
+        for n in new:
+            lines.append(f"  new:     {n}  ({how.get(n, f'cq guide {n}')})")
+        ch = self.changes(c.get("news_seen") or 0)
+        if ch:
+            lines.append("what changed (cq news for all of it):")
+            lines += [f"  - {e['head']}" for e in ch[-5:]]
+        return "\n".join(lines)
+
+    def op_news(self, uid, req):
+        c = self.client(uid, req.get("name"))
+        ch = self.changes(0 if req.get("all") else (c.get("news_seen") or 0))
+        self.db.x("UPDATE clients SET news_seen=? WHERE id=?", now(), c["id"])
+        return {"changes": ch}
+
+    def op_guide(self, uid, req):
+        c = self.client(uid, req.get("name")) if req.get("name") else None
+        v = self.prompt_versions()
+        topics = sorted(n for n in v if n not in ("primer",))
+        t = req.get("topic")
+        if not t:
+            return {"topics": topics}
+        if t not in topics:
+            raise ValueError(f"no guide {t!r}; there are: {', '.join(topics)}")
+        f = os.path.join(self.PROMPTS, (f"guide-{t}.md" if os.path.exists(os.path.join(self.PROMPTS, f"guide-{t}.md"))
+                                        else f"{t}.yaml"))
+        if c:
+            self.mark_seen(c, [t])
+        return {"text": open(f).read(), "version": v[t]}
+
+    def broadcast_prompt_changes(self):
+        """At start (a deploy): if prompts changed since the last broadcast, message every chat that had read a
+        changed one, so chats waiting in msg-wait learn of it too."""
+        v = self.prompt_versions()
+        last = jload((self.db.one("SELECT v FROM kv WHERE k='prompt_versions'") or {}).get("v"), {})
+        if last == v:
+            return
+        self.db.x("INSERT OR REPLACE INTO kv(k, v) VALUES ('prompt_versions', ?)", jdump(v))
+        if not last:
+            return                                   # the first start: nothing to announce
+        changed = sorted(n for n in v if last.get(n) != v[n])
+        sysc = self.db.one("SELECT * FROM clients WHERE uid=0 AND name='cq'")
+        if not sysc:
+            cid = self.db.x("INSERT INTO clients(uid, user, name, first_seen, last_seen) VALUES (0,'root','cq',?,?)",
+                            now(), now())
+            sysc = self.db.one("SELECT * FROM clients WHERE id=?", cid)
+        ch = self.changes(now() - 7 * 86400)
+        body = ("cq's guidance changed: " + ", ".join(changed) + ".\nRe-read the ones you use (cq hello for the "
+                "primer, cq guide <name> for the rest), and adopt the new behaviour.\n")
+        if ch:
+            body += "\nRecent changes (cq news):\n" + "\n".join(f"- {e['head']}" for e in ch[-5:])
+        for c in self.db.q("SELECT * FROM clients WHERE uid!=0 AND seen IS NOT NULL"):
+            seen = jload(c["seen"], {})
+            if any(n in seen for n in changed) or any(n not in (seen.get("_all") or []) for n in changed):
+                self.send_message(sysc, c, "cq's guidance changed: " + ", ".join(changed), body)
 
     # ------------------------------------------------------------------ identity
     def client(self, uid, name, create=False):
@@ -152,7 +271,12 @@ class Broker:
             self.db.x("UPDATE clients SET role=? WHERE id=?", req["role"], c["id"])
             c = self.db.one("SELECT * FROM clients WHERE id=?", c["id"])
         plans = self.plan_rows(c["id"])
-        return {"client": c, "plans": plans, "mode": "root" if self.root_mode else "shared-identity",
+        self.mark_seen(c, ["primer"])
+        try:
+            primer = open(os.path.join(self.PROMPTS, "primer.md")).read()
+        except OSError:
+            primer = ""
+        return {"client": c, "plans": plans, "primer": primer, "version": self.version(), "mode": "root" if self.root_mode else "shared-identity",
                 "site": {"trees": {k: {"toolchain": v["toolchain"], "external": bool(v["external_build"])}
                                    for k, v in self.site.trees.items()},
                          "hold_max_days": self.site["hold_max_days"], "egress": self.site["egress"],
@@ -800,6 +924,113 @@ class Broker:
             self.peer_timeouts()
             self.dispatch()
         self.refresh_intake()
+        self.auto_upgrade()
+
+    # ------------------------------------------------------------------ versions and upgrades
+    restart_requested = False
+    last_upgrade_check = 0
+
+    def version(self):
+        repo = os.path.dirname(HERE)
+        r = subprocess.run(["git", "-c", "safe.directory=*", "-C", repo, "log", "-1", "--format=%H %ct %s"],
+                           capture_output=True, text=True)
+        h, _, rest = r.stdout.strip().partition(" ")
+        ct, _, subj = rest.partition(" ")
+        return {"sha": h, "short": h[:11], "time": int(ct or 0), "subject": subj, "dir": repo}
+
+    def op_version(self, uid, req):
+        return {"version": self.version(), "source": self.site.get("upgrade_source")}
+
+    def source_trusted(self, source):
+        """Code from `source` will run as root. A URL is trusted only if it is the site's upgrade_source; a local
+        repo, only if root or a user with sudo owns it (they could run code as root anyway)."""
+        if "://" in source or source.startswith("git@"):
+            return source == self.site.get("upgrade_source")
+        try:
+            st = os.stat(source)
+        except OSError:
+            return False
+        if st.st_uid == 0:
+            return True
+        try:
+            owner = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            return False
+        r = subprocess.run(["sudo", "-n", "-l", "-U", owner], capture_output=True, text=True)
+        return r.returncode == 0 and "(ALL" in r.stdout
+
+    def op_upgrade(self, uid, req):
+        """Upgrade the broker to a newer version and restart it in place (running steps are re-adopted). Never a
+        downgrade: the new commit must descend from the running one. The site's source by default; another source
+        only for users with sudo."""
+        source = req.get("source") or self.site.get("upgrade_source")
+        if not source:
+            raise ValueError("no upgrade source: give --source, or set upgrade_source in site.yaml")
+        if req.get("source") and req["source"] != self.site.get("upgrade_source"):
+            _, _, user = self.user_ids(uid)
+            r = subprocess.run(["sudo", "-n", "-l", "-U", user], capture_output=True, text=True)
+            if r.returncode != 0 or "(ALL" not in r.stdout:
+                raise ValueError("only users with sudo may upgrade cq from a source other than the site's")
+        if not self.root_mode:
+            raise ValueError("upgrades are for the root broker (a dev broker runs from its checkout)")
+        if not self.source_trusted(source):
+            raise ValueError(f"{source} is not a trusted source: it must be the site's upgrade_source, or a repo "
+                             "owned by root or by a user with sudo (its code will run as root)")
+        return self.do_upgrade(source, req.get("ref") or "main", who=uid)
+
+    def do_upgrade(self, source, ref, who=None):
+        repo = os.path.dirname(HERE)
+        g = lambda *a: subprocess.run(["git", "-c", "safe.directory=*", "-C", repo, *a], capture_output=True, text=True)
+        f = g("fetch", "-q", source, ref)
+        if f.returncode:
+            raise ValueError(f"fetch {source} {ref}: {f.stderr.strip()[-300:]}")
+        new = g("rev-parse", "FETCH_HEAD").stdout.strip()
+        cur = g("rev-parse", "HEAD").stdout.strip()
+        if new == cur:
+            return {"result": "current", "version": cur[:11]}
+        if g("merge-base", "--is-ancestor", cur, new).returncode != 0:
+            # older, or unrelated: never go backwards
+            return {"result": "refused", "version": cur[:11],
+                    "why": f"{new[:11]} does not descend from the running {cur[:11]}: cq never downgrades"}
+        # check the new code before switching: compile it in a staging copy
+        import tempfile
+        stage = tempfile.mkdtemp(prefix="cq-upgrade-")
+        try:
+            a = subprocess.run(f"git -c safe.directory='*' -C {repo} archive {new} | tar -x -C {stage}", shell=True,
+                               capture_output=True, text=True)
+            c = subprocess.run([sys.executable, "-m", "py_compile", *[os.path.join(stage, "cq", f) for f in
+                                os.listdir(os.path.join(stage, "cq")) if f.endswith(".py")]], capture_output=True,
+                               text=True) if a.returncode == 0 else a
+            if c.returncode:
+                return {"result": "refused", "version": cur[:11],
+                        "why": f"{new[:11]} does not compile: {c.stderr.strip()[-300:]}"}
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        r = g("reset", "-q", "--hard", new)
+        if r.returncode:
+            raise ValueError(f"switching to {new[:11]}: {r.stderr.strip()[-300:]}")
+        subprocess.run(["chown", "-R", "root:root", repo], capture_output=True)
+        log = g("log", "--oneline", f"{cur}..{new}").stdout.strip().splitlines()
+        self.db.event("host", f"cq upgraded {cur[:11]} -> {new[:11]} ({len(log)} commits): restarting in place",
+                      uid=who)
+        self.restart_requested = True
+        return {"result": "upgraded", "from": cur[:11], "version": new[:11], "commits": log[:20]}
+
+    def auto_upgrade(self):
+        """Always run the latest: check the site's source every upgrade_check_minutes."""
+        src = self.site.get("upgrade_source")
+        mins = self.site.get("upgrade_check_minutes", 30)
+        if not src or not self.root_mode or not mins or now() - self.last_upgrade_check < mins * 60:
+            return
+        self.last_upgrade_check = now()
+        try:
+            if self.source_trusted(src):
+                with self.lock:
+                    r = self.do_upgrade(src, self.site.get("upgrade_ref", "main"))
+                if r.get("result") == "refused":
+                    self.db.event("host", f"auto-upgrade refused: {r['why']}")
+        except Exception as e:
+            self.db.event("host", f"auto-upgrade failed: {e!r}"[:200])
 
     last_intake = 0
 
@@ -1476,6 +1707,13 @@ class Handler(socketserver.StreamRequestHandler):
                 raise ValueError(f"unknown op {req.get('op')!r}")
             with self.server.broker.lock:
                 rep = fn(uid, req)
+                if req.get("op") not in ("hello", "guide", "news"):
+                    try:
+                        n = self.server.broker.notice(uid, req.get("name"))
+                        if n:
+                            rep["notice"] = n
+                    except Exception:
+                        traceback.print_exc()
             rep["ok"] = True
         except (ValueError, KeyError, planmod.PlanError) as e:
             rep = {"ok": False, "error": str(e)}
@@ -1510,12 +1748,20 @@ def main():
         stop["now"] = True
     _s.signal(_s.SIGTERM, _term)
     _s.signal(_s.SIGINT, _term)
-    while not stop["now"]:
+    while not stop["now"] and not br.restart_requested:
         try:
             br.tick()
         except Exception:
             traceback.print_exc()
         time.sleep(1)
+    if br.restart_requested:
+        # a new version is in place: hand over to it (same pid, so systemd keeps tracking us); the new broker
+        # re-adopts the running steps from their units
+        print("cq-broker: restarting into the new version", flush=True)
+        time.sleep(1)                     # let the upgrade request's reply go out
+        srv.shutdown()
+        srv.server_close()
+        os.execv(sys.executable, [sys.executable, "-m", "cq.broker"])
     if br.root_mode:
         # steps run in their own systemd units and outlive us; the next broker re-adopts them
         print(f"cq-broker: stopping; {len(br.running)} running steps continue in their units", flush=True)

@@ -97,9 +97,10 @@ def main():
     toy = os.path.join(work, "toy")
     make_toy(toy)
     site = os.path.join(work, "site.yaml")
+    shutil.copytree(os.path.join(REPO, "prompts"), os.path.join(work, "prompts"))
     with open(site, "w") as f:
         f.write(f"root: {work}/root\nmax_steps: 3\nmax_build_jobs: 4\nmin_free_gb: 1\nccache_dir: {work}/ccache\n"
-                f"port_base: 31000\ncluster_ram_dir: {work}/clusters-ram\ntrees:\n  toy: {{repo: {toy}, toolchain: system, targets: [all], submodules: false}}\n")
+                f"port_base: 31000\ncluster_ram_dir: {work}/clusters-ram\nprompts_dir: {work}/prompts\ntrees:\n  toy: {{repo: {toy}, toolchain: system, targets: [all], submodules: false}}\n")
     ENV = dict(os.environ, CQ_SITE=site)
     broker = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
                               stdout=open(os.path.join(work, "broker.log"), "w"), stderr=subprocess.STDOUT)
@@ -288,6 +289,25 @@ tests:
         peer("feature", "approve", str(fid), "--note", "approved by the user in the tester's chat")
         check("approved" in cq("msg", "inbox"), "the requester is told at each step")
 
+        print("guidance changes: notices, news, broadcast")
+        cq("guide", "plan")
+        r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=ENV)
+        check("guidance changed" not in r.stderr, "no notice while nothing changed")
+        with open(os.path.join(work, "prompts", "guide-plan.md"), "a") as f:
+            f.write("\nNEW RULE: always run the new thing.\n")
+        with open(os.path.join(work, "prompts", "CHANGES.md"), "a") as f:
+            f.write("\n## 2099-01-01 00:00 plan: the new thing\nRun the new thing.\n")
+        with open(os.path.join(work, "prompts", "guide-extra.md"), "w") as f:
+            f.write("# a new guide\n")
+        time.sleep(11)                                # the broker re-reads prompts every 10 s
+        r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=ENV)
+        check("changed: plan" in r.stderr and "new:     extra" in r.stderr and "the new thing" in r.stderr,
+              "a changed guide the chat read, and a new one, are announced on its next command")
+        check("NEW RULE" in cq("guide", "plan"), "cq guide serves the current version")
+        r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=ENV)
+        check("changed: plan" not in r.stderr, "re-reading a guide clears its notice")
+        check("the new thing" in cq("news"), "cq news shows the changelog entries")
+
         print("holds, cleanup, cancel, rename")
         cq("hold", "p1", "bad", "--for", "1d", "--why", "test")
         r = json.loads(cq("--json", "clean", "logs", "--plan", "p1"))
@@ -308,6 +328,27 @@ tests:
         r = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "plans"], capture_output=True,
                                       text=True, env=ENV).stdout)
         check(len(r["plans"]) >= 4, "rename keeps the chat's plans")
+        broker.terminate()
+        broker.wait(30)
+        with open(os.path.join(work, "prompts", "guide-debug.md"), "a") as f:
+            f.write("\nanother change\n")
+        cq_ = lambda: None
+        broker2 = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
+                                   stdout=open(os.path.join(work, "broker2.log"), "w"), stderr=subprocess.STDOUT)
+        for _ in range(120):
+            if os.path.exists(os.path.join(work, "root", "broker.sock")):
+                try:
+                    r = subprocess.run([*CQ, "--name", "cq dev test 2", "msg", "inbox"], capture_output=True,
+                                       text=True, env=ENV)
+                    if r.returncode == 0:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.25)
+        check("guidance changed" in r.stdout and "debug" in r.stdout,
+              "a restart (deploy) with changed guides messages the chats that read them")
+        broker2.terminate()
+        broker2.wait(30)
         wt = sh(f"git -C {toy} worktree list")
         check(wt.count("\n") == 1, "builds never register worktrees in the source repo")
     finally:

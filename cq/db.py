@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS features (
     id INTEGER PRIMARY KEY, ts REAL, client_id INTEGER, title TEXT, body TEXT, state TEXT DEFAULT 'requested',
     notes TEXT DEFAULT '[]', updated REAL);
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 CREATE INDEX IF NOT EXISTS attempts_test ON attempts(test_id);
 CREATE INDEX IF NOT EXISTS tests_plan ON tests(plan_id);
 CREATE INDEX IF NOT EXISTS events_plan ON events(plan_id);
@@ -56,7 +57,8 @@ class DB:
         # columns added after the first release
         for table, col, decl in (("attempts", "unit", "TEXT"), ("builds", "unit", "TEXT"),
                                  ("tests", "stage", "INTEGER DEFAULT 0"), ("tests", "cond", "TEXT"),
-                                 ("tests", "hist_from", "INTEGER DEFAULT 1"), ("plans", "review", "TEXT"), ("clients", "role", "TEXT")):
+                                 ("tests", "hist_from", "INTEGER DEFAULT 1"), ("plans", "review", "TEXT"), ("clients", "role", "TEXT"),
+                                 ("clients", "seen", "TEXT"), ("clients", "news_seen", "REAL DEFAULT 0")):
             cols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")

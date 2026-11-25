@@ -22,6 +22,10 @@ DEFAULTS = {
     "port_base": 20000,               # per-attempt port blocks: [port_base, port_base + port_blocks*port_block)
     "port_block": 100,
     "port_blocks": 50,
+    "upgrade_source": None,           # where the broker gets new versions (a git URL or a root/sudo-owned repo)
+    "upgrade_ref": "main",
+    "upgrade_check_minutes": 30,      # check the source this often; never a downgrade
+    "prompts_dir": None,              # the guides cq serves; default: the install's prompts/
     "kvm": None,                      # the KVM rig: {harness, setup, harness_base}; kind: kvm (root, sudo users only)
     "known_failures": [],             # [{test: <regex>, why: <reason>, tree: <optional>}]: failed -> known-fail
     "peer_review_hours": 2,           # a peer review that isn't answered in this long lets the plan run
