@@ -102,7 +102,11 @@ def main():
     broker = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
                               stdout=open(os.path.join(work, "broker.log"), "w"), stderr=subprocess.STDOUT)
     try:
-        time.sleep(2)
+        sock = os.path.join(work, "root", "broker.sock")
+        for _ in range(120):            # a busy disk can make startup take seconds
+            if os.path.exists(sock):
+                break
+            time.sleep(0.25)
         print("hello")
         r = subprocess.run([*CQ, "hello", "--name", "host-12"], capture_output=True, text=True, env=ENV)
         check(r.returncode != 0 and "automatic" in r.stderr, "an automatic-looking name is refused")

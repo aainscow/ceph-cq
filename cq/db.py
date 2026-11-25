@@ -46,7 +46,7 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript("BEGIN;\n" + SCHEMA + "\nCOMMIT;")   # one sync, not one per statement
         # columns added after the first release
         for table, col, decl in (("attempts", "unit", "TEXT"), ("builds", "unit", "TEXT")):
             cols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]
