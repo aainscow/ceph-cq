@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""End-to-end test of cq in dev (shared-identity) mode on a toy git repo: builds, every phase-1 kind, the 0-test
+guard, expect: fail with script_from, automatic base runs, flaky detection, port locks, alone, rebuild, holds,
+cleanup, cancel and rename.
+
+    python3 tests/dev_test.py [workdir]      (default: a new directory under /tmp; needs cmake, ninja, cc, git)
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CQ = [sys.executable, os.path.join(REPO, "bin", "cq")]
+NAME = "cq dev test"
+fails = []
+
+
+def sh(cmd, cwd=None, check=True):
+    r = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True)
+    if check and r.returncode:
+        raise SystemExit(f"{cmd}: {r.stderr}")
+    return r.stdout
+
+
+def cq(*args, inp=None, check=True):
+    r = subprocess.run([*CQ, "--name", NAME, *args], input=inp, capture_output=True, text=True, env=ENV)
+    if check and r.returncode:
+        raise SystemExit(f"cq {' '.join(args)}: {r.stderr}")
+    return r.stdout
+
+
+def check(cond, what):
+    print(f"  {'ok  ' if cond else 'FAIL'} {what}")
+    if not cond:
+        fails.append(what)
+
+
+def plan(name):
+    return json.loads(cq("--json", "show", name))["plan"]
+
+
+def wait_done(name, timeout=180):
+    end = time.time() + timeout
+    while time.time() < end:
+        p = plan(name)
+        if p["state"] == "done":
+            return {t["name"]: t for t in p["tests"]}
+        time.sleep(2)
+    raise SystemExit(f"plan {name} not done after {timeout} s")
+
+
+def make_toy(d):
+    os.makedirs(f"{d}/qa/standalone/misc")
+    files = {
+        "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
+                          "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)\nadd_executable(fake_gtest fake.c)\n"
+                          "enable_testing()\nadd_test(NAME t_ok COMMAND true)\n"
+                          "add_test(NAME t_bug COMMAND sh -c \"test -f ${CMAKE_SOURCE_DIR}/FIXED\")\n",
+        "fake.c": r'''#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int c, char **v) {
+  const char *f = "";
+  for (int i = 1; i < c; i++) if (!strncmp(v[i], "--gtest_filter=", 15)) f = v[i] + 15;
+  if (!strcmp(f, "None*")) { printf("[==========] 0 tests from 0 test suites ran. (0 ms total)\n[  PASSED  ] 0 tests.\n"); return 0; }
+  int flaky = getenv("FLAKY") && getpid() % 2;
+  printf("[==========] 3 tests from 1 test suite ran. (1 ms total)\n");
+  if (flaky) { printf("x.cc:1: Failure\n[  FAILED  ] Suite.Flaky\n[  PASSED  ] 2 tests.\n[  FAILED  ] 1 test, listed below:\n[  FAILED  ] Suite.Flaky\n"); return 1; }
+  printf("x.cc:2: Skipped\nneeds a feature\n[  PASSED  ] 2 tests.\n[  SKIPPED ] 1 test, listed below:\n[  SKIPPED ] Suite.NeedsFeature\n"); return 0;
+}
+''',
+        "qa/standalone/misc/pass.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\nTEST_ok() { echo fine; }\nTEST_ok\n',
+        "qa/standalone/misc/bug.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\n'
+                                     'TEST_bug() { test -f $CEPH_ROOT/FIXED || return 1; }\nTEST_bug\n',
+    }
+    for f, c in files.items():
+        with open(os.path.join(d, f), "w") as fh:
+            fh.write(c)
+    sh("git init -q -b main . && git -c user.name=t -c user.email=t@t add -A && "
+       "git -c user.name=t -c user.email=t@t commit -qm base && git tag base", cwd=d)
+    open(f"{d}/FIXED", "w").close()
+    with open(f"{d}/qa/standalone/misc/newtest.sh", "w") as fh:
+        fh.write('#!/bin/bash\nTEST_catches() { test -f $CEPH_ROOT/FIXED || return 1; }\nTEST_catches\n')
+    sh("git add -A && git -c user.name=t -c user.email=t@t commit -qm fix && git branch fix", cwd=d)
+
+
+def main():
+    global ENV
+    work = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="cq-dev-test-")
+    toy = os.path.join(work, "toy")
+    make_toy(toy)
+    site = os.path.join(work, "site.yaml")
+    with open(site, "w") as f:
+        f.write(f"root: {work}/root\nmax_steps: 3\nmax_build_jobs: 4\nmin_free_gb: 1\nccache_dir: {work}/ccache\n"
+                f"port_base: 31000\ntrees:\n  toy: {{repo: {toy}, toolchain: system, targets: [all], submodules: false}}\n")
+    ENV = dict(os.environ, CQ_SITE=site)
+    broker = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
+                              stdout=open(os.path.join(work, "broker.log"), "w"), stderr=subprocess.STDOUT)
+    try:
+        time.sleep(2)
+        print("hello")
+        r = subprocess.run([*CQ, "hello", "--name", "host-12"], capture_output=True, text=True, env=ENV)
+        check(r.returncode != 0 and "automatic" in r.stderr, "an automatic-looking name is refused")
+        check("You are 'cq dev test'" in cq("hello", "--name", NAME), "hello registers the name")
+
+        print("plan 1: kinds, guard, expect fail, base runs")
+        cq("submit", "-", inp="""
+name: p1
+refs: {branch: fix, base: base}
+builds: {b: {tree: toy, ref: branch}, base: {tree: toy, ref: base}}
+tests:
+  unit:     {kind: ctest, build: b, compare_with: base}
+  gt:       {kind: gtest, build: b, binary: fake_gtest}
+  gt-empty: {kind: gtest, build: b, binary: fake_gtest, filter: 'None*'}
+  sa:       {kind: standalone, build: b, script: 'misc/*.sh'}
+  repro:    {kind: standalone, build: base, script_from: b, script: misc/newtest.sh, expect: fail}
+  bad:      {kind: shell, build: b, cmd: 'exit 3', compare_with: base}
+  bug:      {kind: ctest, build: base, regex: t_bug}
+""")
+        t = wait_done("p1")
+        check(t["unit"]["status"] == "passed", "ctest passes on the fix")
+        check(t["gt"]["status"] == "passed" and t["gt"]["attempts"][-1]["counts"]["skipped"] == 1
+              and t["gt"]["attempts"][-1]["counts"]["skip_reasons"] == ["needs a feature"], "gtest: skips and reasons counted")
+        check(t["gt-empty"]["status"] == "error", "0 tests ran is an error, not a pass")
+        check(sorted(n for n in t if n.startswith("sa/")) == ["sa/bug", "sa/newtest", "sa/pass"], "glob: one test per script")
+        check(t["repro"]["status"] == "passed" and "as expected" in t["repro"]["attempts"][-1]["summary"],
+              "expect: fail + script_from: the new test fails on base code")
+        check(t["bad"]["verdict"] == "same-on-base" and "bad@base" in t, "a failure gets an automatic base run and verdict")
+        check(t["bug"]["status"] == "failed", "ctest failure counted")
+
+        print("plan 2: flaky, ports, alone, rebuild")
+        cq("submit", "-", inp="""
+name: p2
+builds: {b: {tree: toy, ref: fix}, base: {tree: toy, ref: base}}
+tests:
+  flaky:  {kind: gtest, build: b, binary: fake_gtest, env: {FLAKY: '1'}}
+  sa-a:   {kind: standalone, build: b, script: misc/pass.sh}
+  sa-b:   {kind: standalone, build: b, script: misc/pass.sh, env: {X: '1'}}
+  timing: {kind: shell, build: b, cmd: 'sleep 1', alone: true}
+  slow:   {kind: shell, build: b, cmd: 'sleep 3'}
+  bug:    {kind: ctest, build: base, regex: t_bug}
+""")
+        wait_done("p2")
+        cq("rerun", "p2", "flaky", "--times", "8")
+        t = wait_done("p2")
+        check(t["flaky"]["status"] == "flaky", "pass and fail on one commit: flaky")
+        a, b = t["sa-a"]["attempts"][-1], t["sa-b"]["attempts"][-1]
+        check(a["ended"] <= b["started"] or b["ended"] <= a["started"], "scripts sharing a hard-coded port never overlap")
+        tm, sl = t["timing"]["attempts"][0], t["slow"]["attempts"][0]
+        check(tm["started"] >= sl["ended"] or tm["ended"] <= sl["started"], "an alone test runs with the host to itself")
+        cq("rebuild", "p2", "base", "--ref", "fix")
+        t = wait_done("p2")
+        check(t["bug"]["status"] == "passed", "rebuild onto the fix re-runs the build's tests")
+
+        print("holds, cleanup, cancel, rename")
+        cq("hold", "p1", "bad", "--for", "1d", "--why", "test")
+        r = json.loads(cq("--json", "clean", "logs", "--plan", "p1"))
+        held = [i for i in r["items"] if "/bad/" in i["path"]]
+        check(not held and r["items"], "clean logs skips held logs")
+        check("logs were deleted" in subprocess.run([*CQ, "--name", NAME, "logs", "p1", "unit"], capture_output=True,
+                                                     text=True, env=ENV).stderr, "deleted logs: summary kept, logs gone")
+        cq("submit", "-", inp="name: p3\nbuilds: {b: {tree: toy, ref: fix}}\n"
+                              "tests: {long: {kind: shell, build: b, cmd: 'sleep 300'}}\n")
+        time.sleep(3)
+        r = json.loads(cq("--json", "clean", "builds", "--dry-run"))
+        check(all("toy-" + plan("p3")["builds"][0]["sha"][:12] not in i["path"] for i in r["items"]),
+              "a build a running test needs is not cleanable")
+        cq("cancel", "p3")
+        t = wait_done("p3", 30)
+        check(t["long"]["status"] == "cancelled", "cancel stops a running test")
+        out = cq("hello", "--name", "cq dev test 2", "--was", NAME)
+        r = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "plans"], capture_output=True,
+                                      text=True, env=ENV).stdout)
+        check(len(r["plans"]) == 3, "rename keeps the chat's plans")
+    finally:
+        broker.terminate()
+        broker.wait(30)
+    print(f"\n{'ALL PASSED' if not fails else f'{len(fails)} FAILED: ' + '; '.join(fails)}  (work dir {work})")
+    if not fails and len(sys.argv) < 2:
+        sh(f"git -C {toy} worktree prune", check=False)
+        shutil.rmtree(work, ignore_errors=True)
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()

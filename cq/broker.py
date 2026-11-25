@@ -1,0 +1,872 @@
+"""cq-broker: the common work queue and the host's shared resources.
+
+Runs as root (one per host) or, in dev / shared-identity mode, as an ordinary user. Clients talk to it over a
+Unix socket; the kernel tells it who they are (SO_PEERCRED). It never runs a client-supplied command as root:
+every step runs as the submitting user, through systemd-run --uid (root mode) or as itself (dev mode).
+
+Protocol: one JSON request per connection, one JSON reply: {"op": ..., ...} -> {"ok": true, ...} | {"ok": false,
+"error": "..."}.
+"""
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+from . import plan as planmod
+from .config import Site
+from .db import DB, jdump, jload
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EXECUTOR = os.path.join(HERE, "executor.py")
+AUTO_NAME = re.compile(r"^(host|session|chat|claude)?[-_ ]?\d+$|^[0-9a-f]{8}-[0-9a-f-]{27}$|^\s*$", re.I)
+DONE = ("passed", "failed", "error", "timeout", "cancelled", "blocked", "flaky")
+
+
+def now():
+    return time.time()
+
+
+def fmt_t(t):
+    return time.strftime("%H:%M", time.gmtime(t)) if t else "-"
+
+
+class Broker:
+    def __init__(self, site):
+        self.site = site
+        self.root_mode = os.geteuid() == 0
+        os.umask(0o022)        # don't inherit sudo's 077: users must reach the socket and their own dirs
+        for d, mode in ((site.root, 0o755), (os.path.join(site.root, "users"), 0o755),
+                        (os.path.join(site.root, "shared"), 0o755), (site.shared_builds_dir(), 0o2777)):
+            os.makedirs(d, exist_ok=True)
+            os.chmod(d, mode)
+        if self.root_mode:
+            try:
+                os.chown(site.shared_builds_dir(), -1, grp.getgrnam(site["group"]).gr_gid)
+            except KeyError:
+                pass
+        self.db = DB(site.db)
+        # the queue holds every user's plans: only the broker reads it (clients go through the socket)
+        for f in (site.db, site.db + "-wal", site.db + "-shm"):
+            if os.path.exists(f):
+                os.chmod(f, 0o600)
+        self.running = {}          # attempt or build key -> {"proc", "kind", "uid", "ports", "locks", "alone"}
+        self.locked_ports = {}     # hard-coded port -> holder key
+        self.port_blocks = {}      # block index -> holder key
+        self.lock = threading.RLock()
+        self.stop = False
+        # attempts left 'running' by a previous broker: their processes are gone (graceful restart waits for
+        # them; a crash does not), so put them back in the queue
+        for a in self.db.q("SELECT id, test_id FROM attempts WHERE status IN ('running','starting')"):
+            self.db.x("UPDATE attempts SET status='queued', started=NULL WHERE id=?", a["id"])
+        self.db.x("UPDATE builds SET status='pending' WHERE status='building'")
+
+    # ------------------------------------------------------------------ identity
+    def client(self, uid, name, create=False):
+        if not name:
+            raise ValueError("say who you are: --name \"<your chat's name>\" (run cq hello first)")
+        c = self.db.one("SELECT * FROM clients WHERE uid=? AND name=?", uid, name)
+        if c:
+            self.db.x("UPDATE clients SET last_seen=? WHERE id=?", now(), c["id"])
+            return c
+        if not create:
+            raise ValueError(f"no chat named {name!r} for your user; run: cq hello --name \"{name}\"")
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            user = str(uid)
+        cid = self.db.x("INSERT INTO clients(uid, user, name, first_seen, last_seen) VALUES (?,?,?,?,?)",
+                        uid, user, name, now(), now())
+        return self.db.one("SELECT * FROM clients WHERE id=?", cid)
+
+    def plan_for(self, uid, req):
+        c = self.client(uid, req.get("name"))
+        p = self.db.one("SELECT * FROM plans WHERE client_id=? AND name=?", c["id"], req.get("plan"))
+        if not p:
+            raise ValueError(f"no plan {req.get('plan')!r} for {c['name']!r}")
+        return c, p
+
+    # ------------------------------------------------------------------ ops
+    def op_hello(self, uid, req):
+        name = (req.get("name") or "").strip()
+        if AUTO_NAME.match(name) or len(name) > 80:
+            raise ValueError(f"{name!r} looks automatic or is too long. Use the name the user sees for this chat "
+                             "(in Claude Code: the /rename name). It is what the user sees next to your work in "
+                             "cq top.")
+        if req.get("was"):
+            old = self.db.one("SELECT * FROM clients WHERE uid=? AND name=?", uid, req["was"])
+            if old and not self.db.one("SELECT id FROM clients WHERE uid=? AND name=?", uid, name):
+                self.db.x("UPDATE clients SET name=? WHERE id=?", name, old["id"])
+                self.db.event("client", f"{req['was']!r} renamed to {name!r}", uid=uid)
+        c = self.client(uid, name, create=True)
+        plans = self.plan_rows(c["id"])
+        return {"client": c, "plans": plans, "mode": "root" if self.root_mode else "shared-identity",
+                "site": {"trees": {k: {"toolchain": v["toolchain"], "external": bool(v["external_build"])}
+                                   for k, v in self.site.trees.items()},
+                         "hold_max_days": self.site["hold_max_days"], "egress": self.site["egress"],
+                         "packages": self.site["packages"]}}
+
+    def op_submit(self, uid, req):
+        c = self.client(uid, req.get("name"))
+        pid = planmod.load_into_db(self.db, self.site, c, req["spec"], priority=int(req.get("priority", 2)))
+        return {"plan_id": pid, "plan": self.plan_detail(pid)}
+
+    def op_plans(self, uid, req):
+        c = self.client(uid, req.get("name"))
+        return {"plans": self.plan_rows(c["id"])}
+
+    def op_plan(self, uid, req):
+        _, p = self.plan_for(uid, req)
+        return {"plan": self.plan_detail(p["id"])}
+
+    def op_rerun(self, uid, req):
+        _, p = self.plan_for(uid, req)
+        names = req.get("tests") or []
+        tests = self.db.q("SELECT * FROM tests WHERE plan_id=? AND base_of IS NULL", p["id"])
+        if req.get("failed"):
+            tests = [t for t in tests if t["status"] in ("failed", "error", "timeout", "blocked", "flaky")]
+        elif names:
+            sel = [t for t in tests if t["name"] in names or any(t["name"].startswith(n + "/") for n in names)]
+            missing = [n for n in names if not any(t["name"] == n or t["name"].startswith(n + "/") for t in tests)]
+            if missing:
+                raise ValueError(f"no such tests in {p['name']}: {', '.join(missing)}")
+            tests = sel
+        else:
+            raise ValueError("name tests to re-run, or --failed")
+        build_id = None
+        if req.get("build"):
+            b = self.db.one("SELECT * FROM builds WHERE plan_id=? AND name=?", p["id"], req["build"])
+            if not b:
+                raise ValueError(f"no build {req['build']!r} in {p['name']}")
+            build_id = b["id"]
+        times = max(1, min(int(req.get("times", 1)), 50))
+        out = []
+        # a re-run of a test whose build failed retries the build (the agent may have fixed the host or the ref)
+        for bid in {build_id or t["build_id"] for t in tests}:
+            self.db.x("UPDATE builds SET status='pending', summary=NULL WHERE id=? AND status='failed'", bid)
+        for t in tests:
+            if req.get("alone"):
+                self.db.x("UPDATE tests SET alone=1 WHERE id=?", t["id"])
+            for _ in range(times):
+                out.append(self.queue_attempt(t, build_id or t["build_id"]))
+        self.db.event("rerun", f"re-run of {len(tests)} tests x{times}", uid=uid, plan_id=p["id"])
+        return {"queued": out}
+
+    def op_rebuild(self, uid, req):
+        """Point a build at a new ref (the agent pushed a fix) and queue its tests again."""
+        _, p = self.plan_for(uid, req)
+        b = self.db.one("SELECT * FROM builds WHERE plan_id=? AND name=?", p["id"], req.get("build"))
+        if not b:
+            raise ValueError(f"no build {req.get('build')!r} in {p['name']}")
+        sha = planmod.resolve(self.site, b["tree"], req.get("ref") or b["ref"])
+        self.db.x("UPDATE builds SET sha=?, ref=?, status='pending', path=NULL, summary=NULL WHERE id=?",
+                  sha, req.get("ref") or b["ref"], b["id"])
+        n = 0
+        if not req.get("no_rerun"):
+            for t in self.db.q("SELECT * FROM tests WHERE build_id=? AND base_of IS NULL", b["id"]):
+                self.queue_attempt(t, b["id"])
+                n += 1
+        self.db.event("rebuild", f"build {b['name']} now {sha[:11]}; {n} tests queued", uid=uid, plan_id=p["id"])
+        return {"sha": sha, "requeued": n}
+
+    def op_cancel(self, uid, req):
+        _, p = self.plan_for(uid, req)
+        rows = self.db.q("SELECT a.id FROM attempts a JOIN tests t ON a.test_id=t.id WHERE t.plan_id=? AND "
+                         "a.status IN ('queued','starting','running')" + (" AND t.name=?" if req.get("test") else ""),
+                         p["id"], *([req["test"]] if req.get("test") else []))
+        for r in rows:
+            self.cancel_attempt(r["id"])
+        if not req.get("test"):
+            self.db.x("UPDATE plans SET state='cancelled' WHERE id=?", p["id"])
+        return {"cancelled": len(rows)}
+
+    def op_attempt(self, uid, req):
+        """Where an attempt's files are, for the client to read with its own permissions."""
+        _, p = self.plan_for(uid, req)
+        t = self.db.one("SELECT * FROM tests WHERE plan_id=? AND name=?", p["id"], req.get("test"))
+        if not t:
+            b = self.db.one("SELECT * FROM builds WHERE plan_id=? AND name=?", p["id"], req.get("test"))
+            if b:
+                return {"build": b, "dir": self.build_log_dir(b)}
+            raise ValueError(f"no test or build {req.get('test')!r} in {p['name']}")
+        q = "SELECT * FROM attempts WHERE test_id=? " + ("AND n=? " if req.get("attempt") else "") + "ORDER BY n DESC LIMIT 1"
+        a = self.db.one(q, t["id"], *([int(req["attempt"])] if req.get("attempt") else []))
+        return {"test": t, "attempt": a}
+
+    def op_hold(self, uid, req):
+        c = self.client(uid, req.get("name"))
+        days = float(req.get("days", 3))
+        if days <= 0 or days > self.site["hold_max_days"]:
+            raise ValueError(f"a hold lasts up to {self.site['hold_max_days']} days")
+        until = now() + days * 86400
+        why = (req.get("why") or "").strip()
+        if not why:
+            raise ValueError("say why (--why): other users see it in cq top")
+        _, p = self.plan_for(uid, req)
+        if req.get("what") == "build":
+            n = self.db.x("UPDATE builds SET hold_until=?, hold_by=?, hold_why=? WHERE plan_id=? AND name=?",
+                          until, c["name"], why, p["id"], req["target"])
+        else:
+            sql = ("UPDATE attempts SET hold_until=?, hold_by=?, hold_why=? WHERE test_id IN "
+                   "(SELECT id FROM tests WHERE plan_id=?" + (" AND (name=? OR name LIKE ?)" if req.get("target") else "")
+                   + ")" + (" AND n=?" if req.get("attempt") else ""))
+            args = [until, c["name"], why, p["id"]]
+            if req.get("target"):
+                args += [req["target"], req["target"] + "/%"]
+            if req.get("attempt"):
+                args.append(int(req["attempt"]))
+            self.db.x(sql, *args)
+        self.db.event("hold", f"{c['name']} holds {req.get('what', 'logs')} {p['name']}/{req.get('target') or '*'} "
+                      f"until {time.strftime('%Y-%m-%d %H:%M', time.gmtime(until))} UTC: {why}", uid=uid, plan_id=p["id"])
+        return {"until": until}
+
+    def op_release(self, uid, req):
+        _, p = self.plan_for(uid, req)
+        self.db.x("UPDATE attempts SET hold_until=0 WHERE test_id IN (SELECT id FROM tests WHERE plan_id=?)", p["id"])
+        self.db.x("UPDATE builds SET hold_until=0 WHERE plan_id=?", p["id"])
+        return {}
+
+    def op_clean(self, uid, req):
+        """Anyone may clean anything that is not held and not needed. Deleting is not reading."""
+        c = self.client(uid, req.get("name"))
+        what = req.get("what")
+        dry = bool(req.get("dry_run"))
+        if what == "builds":
+            items = self.cleanable_builds()
+        elif what == "logs":
+            items = self.cleanable_logs(req)
+        else:
+            raise ValueError("clean builds | clean logs")
+        freed = 0
+        done = []
+        for it in items:
+            sz = du(it["path"])
+            if not dry:
+                self.delete_item(it, by=c["name"])
+            freed += sz
+            done.append({"what": it["kind"], "owner": it["owner"], "path": it["path"], "bytes": sz})
+        return {"items": done, "freed": freed, "dry_run": dry}
+
+    def op_events(self, uid, req):
+        c = self.client(uid, req.get("name"))
+        since = float(req.get("since", 0))
+        rows = self.db.q("SELECT e.* FROM events e LEFT JOIN plans p ON e.plan_id=p.id WHERE e.ts>? AND "
+                         "(p.client_id=? OR e.plan_id IS NULL AND e.uid=?) ORDER BY e.id", since, c["id"], uid)
+        return {"events": rows, "now": now()}
+
+    def op_top(self, uid, req):
+        return {"text": self.top_text(uid, req.get("name"), all_=bool(req.get("all")))}
+
+    # ------------------------------------------------------------------ views
+    def plan_rows(self, cid):
+        out = []
+        for p in self.db.q("SELECT * FROM plans WHERE client_id=? ORDER BY id", cid):
+            st = self.db.q("SELECT status, count(*) n FROM tests WHERE plan_id=? AND base_of IS NULL GROUP BY status",
+                           p["id"])
+            out.append({"name": p["name"], "goal": p["goal"], "state": p["state"], "created": p["created"],
+                        "tests": {r["status"]: r["n"] for r in st}})
+        return out
+
+    def plan_detail(self, pid):
+        p = self.db.one("SELECT * FROM plans WHERE id=?", pid)
+        builds = self.db.q("SELECT id, name, tree, ref, sha, flavour, status, path, summary, hold_until, deleted "
+                           "FROM builds WHERE plan_id=?", pid)
+        tests = []
+        for t in self.db.q("SELECT * FROM tests WHERE plan_id=? ORDER BY id", pid):
+            atts = self.db.q("SELECT id, n, status, summary, counts, started, ended, sha, failure, dir, logs_deleted, "
+                             "hold_until FROM attempts WHERE test_id=? ORDER BY n", t["id"])
+            for a in atts:
+                a["counts"] = jload(a["counts"], {})
+            base = self.db.one("SELECT name, status FROM tests WHERE base_of=?", t["id"])
+            tests.append({"name": t["name"], "kind": t["kind"], "status": t["status"], "expect": t["expect"],
+                          "compare_with": t["compare_with"], "base_of": t["base_of"], "verdict": self.verdict(t),
+                          "build": next((b["name"] for b in builds if b["id"] == t["build_id"]), None),
+                          "attempts": atts, "base_test": base})
+        return {"name": p["name"], "goal": p["goal"], "state": p["state"], "builds": builds, "tests": tests}
+
+    def verdict(self, t):
+        if t["base_of"] or t["status"] not in ("failed", "error", "timeout"):
+            return None
+        b = self.db.one("SELECT * FROM tests WHERE base_of=?", t["id"])
+        if not t["compare_with"]:
+            return None
+        if not b or b["status"] in ("queued", "running", "pending"):
+            return "base-pending"
+        return f"same-on-{t['compare_with']}" if b["status"] in ("failed", "error", "timeout") else "new"
+
+    def top_text(self, uid, name=None, all_=False):
+        out = []
+        df = shutil.disk_usage(self.site.disk_path)
+        run = list(self.running.values())
+        q = self.db.one("SELECT count(*) n FROM attempts WHERE status='queued'")["n"]
+        out.append(f"cq @ {socket.gethostname()}  {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC  "
+                   f"[{'root' if self.root_mode else 'shared-identity'}]  running {len(run)}/{self.site['max_steps']}  "
+                   f"queued {q}  free {df.free // 2**30} GB (floor {self.site['min_free_gb']})")
+        out.append("")
+        clients = self.db.q("SELECT c.*, (SELECT max(created) FROM plans WHERE client_id=c.id) last FROM clients c "
+                            "ORDER BY last DESC")
+        for c in clients:
+            mine = c["uid"] == uid
+            plans = self.db.q("SELECT * FROM plans WHERE client_id=? AND (state='active' OR created>?) ORDER BY id",
+                              c["id"], now() - 2 * 86400)
+            if not plans:
+                continue
+            if name and not all_ and not (mine and c["name"] == name):
+                continue
+            out.append(f"{c['user']} / {c['name']}")
+            for p in plans:
+                tests = self.db.q("SELECT * FROM tests WHERE plan_id=? ORDER BY id", p["id"])
+                cnt = {}
+                for t in tests:
+                    if not t["base_of"]:
+                        cnt[t["status"]] = cnt.get(t["status"], 0) + 1
+                summ = "  ".join(f"{k} {v}" for k, v in sorted(cnt.items()))
+                out.append(f"  {p['name']}  [{p['state']}]  {summ}")
+                if not mine:
+                    continue        # other users: metadata only
+                for b in self.db.q("SELECT * FROM builds WHERE plan_id=?", p["id"]):
+                    if b["status"] != "ready":
+                        out.append(f"    build {b['name']:<14} {b['status']:<9} {b['sha'][:11]}  {b['summary'] or ''}"[:150])
+                for t in tests:
+                    a = self.db.one("SELECT * FROM attempts WHERE test_id=? ORDER BY n DESC LIMIT 1", t["id"])
+                    v = self.verdict(t)
+                    mark = {"passed": "ok ", "failed": "FAIL", "error": "ERR", "timeout": "TIME", "flaky": "FLKY",
+                            "running": "run ", "queued": "... ", "blocked": "BLK ", "cancelled": "cxl "}.get(t["status"], t["status"][:4])
+                    n = a["n"] if a else 0
+                    s = (a["summary"] or "") if a else ""
+                    hold = "  [held]" if a and a["hold_until"] > now() else ""
+                    indent = "      " if t["base_of"] else "    "
+                    out.append(f"{indent}{mark:<4} {t['name'][:44]:<44} #{n} {s[:60]}{'  (' + v + ')' if v else ''}{hold}"[:160])
+            out.append("")
+        holds = self.db.q("SELECT 'logs' w, t.name tname, a.hold_by, a.hold_why, a.hold_until FROM attempts a JOIN tests t "
+                          "ON a.test_id=t.id WHERE a.hold_until>? UNION ALL SELECT 'build', name, hold_by, hold_why, "
+                          "hold_until FROM builds WHERE hold_until>?", now(), now())
+        if holds:
+            out.append("holds:")
+            seen = set()
+            for h in holds:
+                k = (h["w"], h["tname"], h["hold_by"])
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append(f"  {h['w']} {h['tname']} by {h['hold_by']} until "
+                           f"{time.strftime('%m-%d %H:%M', time.gmtime(h['hold_until']))}: {h['hold_why']}"[:150])
+        ev = self.db.q("SELECT e.*, c.name cname FROM events e LEFT JOIN plans p ON e.plan_id=p.id LEFT JOIN clients c "
+                       "ON p.client_id=c.id WHERE e.uid=? OR e.kind IN ('clean','host') ORDER BY e.id DESC LIMIT 8", uid)
+        if ev:
+            out.append("recent:")
+            for e in reversed(ev):
+                out.append(f"  {fmt_t(e['ts'])} {e['text']}"[:150])
+        return "\n".join(out)
+
+    # ------------------------------------------------------------------ queue mechanics
+    def queue_attempt(self, t, build_id):
+        n = (self.db.one("SELECT max(n) m FROM attempts WHERE test_id=?", t["id"])["m"] or 0) + 1
+        uid = self.db.one("SELECT uid FROM plans WHERE id=?", t["plan_id"])["uid"]
+        aid = self.db.x("INSERT INTO attempts(test_id, n, uid, build_id, status, queued) VALUES (?,?,?,?,?,?)",
+                        t["id"], n, uid, build_id, "queued", now())
+        self.db.x("UPDATE tests SET status='queued' WHERE id=?", t["id"])
+        self.db.x("UPDATE plans SET state='active' WHERE id=?", t["plan_id"])
+        return {"test": t["name"], "attempt": n}
+
+    def cancel_attempt(self, aid):
+        key = ("a", aid)
+        r = self.running.get(key)
+        if r:
+            r["cancelled"] = True
+            terminate(r["proc"])
+        else:
+            self.db.x("UPDATE attempts SET status='cancelled', ended=? WHERE id=? AND status='queued'", now(), aid)
+            a = self.db.one("SELECT test_id FROM attempts WHERE id=?", aid)
+            self.refresh_test(a["test_id"])
+
+    def shares(self, uid):
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            user = str(uid)
+        sh = self.site["shares"] or {}
+        return float(sh.get(user, sh.get(str(uid), 1)))
+
+    def tick(self):
+        with self.lock:
+            self.reap()
+            self.auto_clean()
+            self.dispatch()
+
+    def dispatch(self):
+        cap = self.site["max_steps"]
+        alone_running = any(r.get("alone") for r in self.running.values())
+        if alone_running:
+            return
+        per_uid = {}
+        for r in self.running.values():
+            per_uid[r["uid"]] = per_uid.get(r["uid"], 0) + 1
+        queued = self.db.q(
+            "SELECT a.*, t.priority tprio, t.alone, t.kind, t.plan_id, t.spec tspec, t.name tname FROM attempts a "
+            "JOIN tests t ON a.test_id=t.id JOIN plans p ON t.plan_id=p.id WHERE a.status='queued' "
+            "AND p.state!='cancelled' ORDER BY a.queued")
+        if not queued:
+            return
+        # fair share: least (running / share) first, then priority, then age
+        queued.sort(key=lambda a: (per_uid.get(a["uid"], 0) / self.shares(a["uid"]), a["tprio"], a["queued"]))
+        builds_running = sum(1 for r in self.running.values() if r["kind"] == "build")
+        for a in queued:
+            if len(self.running) >= cap:
+                break
+            b = self.db.one("SELECT * FROM builds WHERE id=?", a["build_id"])
+            if b["status"] == "failed" or b["deleted"] and b["status"] == "failed":
+                self.finish_attempt(a["id"], {"status": "blocked", "summary": f"build {b['name']} failed: "
+                                              f"{b['summary'] or ''}"[:200]})
+                continue
+            if b["status"] != "ready":
+                if b["status"] == "pending" and builds_running < self.site["max_builds"]:
+                    if self.start_build(b):
+                        builds_running += 1
+                        per_uid[b["uid"]] = per_uid.get(b["uid"], 0) + 1
+                continue
+            if a["alone"] and self.running:
+                break            # an alone test waits for the host to empty, and nothing jumps it
+            spec = jload(a["tspec"])
+            locks = []
+            if a["kind"] == "standalone":
+                locks = self.script_ports(b, spec)
+                if any(p in self.locked_ports for p in locks):
+                    continue
+            if self.start_attempt(a, b, spec, locks):
+                per_uid[a["uid"]] = per_uid.get(a["uid"], 0) + 1
+                if a["alone"]:
+                    break
+
+    def script_ports(self, b, spec):
+        src = os.path.dirname(b["path"].rstrip("/")) if b["path"] else None
+        if spec.get("script_from_build"):
+            sb = self.db.one("SELECT * FROM builds WHERE id=?", spec["script_from_build"])
+            if sb and sb["path"]:
+                src = os.path.dirname(sb["path"].rstrip("/"))
+        if not src:
+            return []
+        try:
+            with open(os.path.join(src, "qa/standalone", spec["script"]), errors="replace") as f:
+                return sorted(set(int(p) for p in re.findall(r"127\.0\.0\.1:(\d{4,5})", f.read())))
+        except OSError:
+            return []
+
+    def alloc_block(self, key):
+        for i in range(self.site["port_blocks"]):
+            if i not in self.port_blocks:
+                self.port_blocks[i] = key
+                return self.site["port_base"] + i * self.site["port_block"]
+        return None
+
+    def user_ids(self, uid):
+        try:
+            pw = pwd.getpwuid(uid)
+            return pw.pw_uid, pw.pw_gid, pw.pw_name
+        except KeyError:
+            return uid, uid, str(uid)
+
+    def mkdir_for(self, path, uid, shared=False):
+        os.makedirs(path, exist_ok=True)
+        if self.root_mode:
+            u, g, _ = self.user_ids(uid)
+            if shared:
+                try:
+                    g = grp.getgrnam(self.site["group"]).gr_gid
+                except KeyError:
+                    pass
+            p = path
+            # chown the path and the parents cq created for this user, up to (and including) the user's own
+            # top directory, never the shared ones above it (users/ must stay root-owned and traversable)
+            stop = self.site.shared_builds_dir() if shared else self.site.user_dir(uid)
+            if not path.startswith(stop):
+                stop = path
+            while p.startswith(stop):
+                try:
+                    st = os.stat(p)
+                    if st.st_uid == 0:
+                        os.chown(p, u, g)
+                        os.chmod(p, 0o2777 if shared else 0o750)
+                except OSError:
+                    pass
+                p = os.path.dirname(p)
+
+    def spawn(self, uid, step_path, key, kind, ports, locks, alone=False, shared=False):
+        u, g, name = self.user_ids(uid)
+        cmd = [sys.executable, EXECUTOR, step_path]
+        if self.root_mode and u != 0:
+            if shared:
+                try:
+                    g = grp.getgrnam(self.site["group"]).gr_gid
+                except KeyError:
+                    pass
+            cmd = ["systemd-run", "--quiet", "--wait", "--collect", "--pipe", f"--uid={u}", f"--gid={g}",
+                   f"--slice=cq-{name}.slice", f"--unit=cq-{kind}-{key[1]}-{int(now())}",
+                   "--property=KillMode=control-group", "--setenv=CCACHE_UMASK=000", *cmd]
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        for p in locks:
+            self.locked_ports[p] = key
+        self.running[key] = {"proc": proc, "kind": kind, "uid": uid, "ports": ports, "locks": locks,
+                             "alone": alone, "dir": os.path.dirname(step_path), "started": now()}
+        return proc
+
+    def start_build(self, b):
+        tree = self.site.trees.get(b["tree"])
+        if not tree:
+            self.db.x("UPDATE builds SET status='failed', summary=? WHERE id=?", f"unknown tree {b['tree']}", b["id"])
+            return False
+        # reuse a ready build of the same commit: the user's own, or a shared one
+        same = self.db.one("SELECT * FROM builds WHERE tree=? AND sha=? AND flavour=? AND status='ready' AND deleted=0 "
+                           "AND path IS NOT NULL AND (uid=? OR shared=1) AND id!=?", b["tree"], b["sha"], b["flavour"],
+                           b["uid"], b["id"])
+        if same and os.path.exists(same["path"]):
+            self.db.x("UPDATE builds SET status='ready', path=?, summary=?, built=? WHERE id=?", same["path"],
+                      f"reused {same['path']}", now(), b["id"])
+            return False
+        if tree.get("external_build"):
+            path = tree["external_build"]
+            top = None
+        else:
+            base = self.site.shared_builds_dir() if b["shared"] else self.site.builds_dir(b["uid"])
+            top = os.path.join(base, f"{b['tree']}-{b['sha'][:12]}-{b['flavour']}")
+            path = os.path.join(top, "src", "build")
+        ldir = self.build_log_dir(b)
+        self.mkdir_for(ldir, b["uid"], shared=bool(b["shared"]))
+        if top:
+            self.mkdir_for(os.path.dirname(top), b["uid"], shared=bool(b["shared"]))
+        cc = self.site.ccache_dir(tree["toolchain"])
+        step = {"kind": "build", "tree": b["tree"], "tree_cfg": tree, "sha": b["sha"], "build_path": top,
+                "ccache_dir": cc, "jobs": self.site["max_build_jobs"], "timeout": 4 * 3600}
+        sp = os.path.join(ldir, "step.json")
+        for f in ("step.log", "result.json"):
+            try:
+                os.remove(os.path.join(ldir, f))
+            except OSError:
+                pass
+        with open(sp, "w") as f:
+            json.dump(step, f)
+        self.chown(sp, b["uid"])
+        self.db.x("UPDATE builds SET status='building', path=? WHERE id=?", path, b["id"])
+        self.spawn(b["uid"], sp, ("b", b["id"]), "build", None, [], shared=bool(b["shared"]))
+        self.db.event("build", f"building {b['name']} ({b['tree']} {b['sha'][:11]})", uid=b["uid"], plan_id=b["plan_id"])
+        return True
+
+    def build_log_dir(self, b):
+        return os.path.join(self.site.runs_dir(b["uid"]), f"plan-{b['plan_id']}", f"build-{b['name']}")
+
+    def chown(self, path, uid):
+        if self.root_mode:
+            u, g, _ = self.user_ids(uid)
+            os.chown(path, u, g)
+
+    def start_attempt(self, a, b, spec, locks):
+        key = ("a", a["id"])
+        block = self.alloc_block(key)
+        if block is None:
+            return False
+        p = self.db.one("SELECT * FROM plans WHERE id=?", a["plan_id"])
+        d = os.path.join(self.site.runs_dir(a["uid"]), f"plan-{p['id']}-{p['name']}",
+                         re.sub(r"[^\w.@-]+", "_", a["tname"]), str(a["n"]))
+        if os.path.exists(d):
+            shutil.rmtree(d, ignore_errors=True)
+        self.mkdir_for(d, a["uid"])
+        bdir = b["path"]
+        step = {"kind": a["kind"], "test": spec, "build_dir": bdir, "src_dir": os.path.dirname(bdir.rstrip("/")),
+                "port_base": block, "timeout": int(spec.get("timeout", 3600)), "attempt_id": a["id"]}
+        if spec.get("script_from_build"):
+            sb = self.db.one("SELECT * FROM builds WHERE id=?", spec["script_from_build"])
+            if not sb or sb["status"] != "ready":
+                self.free_key(key)
+                return False
+            step["script_src_dir"] = os.path.dirname(sb["path"].rstrip("/"))
+        sp = os.path.join(d, "step.json")
+        with open(sp, "w") as f:
+            json.dump(step, f)
+        self.chown(sp, a["uid"])
+        self.db.x("UPDATE attempts SET status='running', started=?, dir=?, sha=?, ports=? WHERE id=?",
+                  now(), d, b["sha"], jdump({"base": block, "locked": locks}), a["id"])
+        self.db.x("UPDATE tests SET status='running' WHERE id=?", a["test_id"])
+        self.spawn(a["uid"], sp, key, "test", block, locks, alone=bool(a["alone"]))
+        return True
+
+    def free_key(self, key):
+        for i, k in list(self.port_blocks.items()):
+            if k == key:
+                del self.port_blocks[i]
+        for p, k in list(self.locked_ports.items()):
+            if k == key:
+                del self.locked_ports[p]
+
+    def reap(self):
+        for key, r in list(self.running.items()):
+            if r["proc"].poll() is None:
+                continue
+            del self.running[key]
+            self.free_key(key)
+            res = read_json(os.path.join(r["dir"], "result.json")) or {
+                "status": "cancelled" if r.get("cancelled") else "error",
+                "summary": "cancelled" if r.get("cancelled") else f"executor exited {r['proc'].returncode} without a result"}
+            if r.get("cancelled"):
+                res["status"] = "cancelled"
+            if key[0] == "b":
+                self.finish_build(key[1], res)
+            else:
+                self.finish_attempt(key[1], res)
+
+    def finish_build(self, bid, res):
+        b = self.db.one("SELECT * FROM builds WHERE id=?", bid)
+        ok = res["status"] == "passed"
+        path = res.get("path") or b["path"]
+        self.db.x("UPDATE builds SET status=?, path=?, built=?, summary=? WHERE id=?",
+                  "ready" if ok else "failed", path, now(), res.get("summary"), bid)
+        self.db.event("build", f"build {b['name']} {'ready' if ok else 'FAILED'}: {res.get('summary')}",
+                      uid=b["uid"], plan_id=b["plan_id"])
+
+    def finish_attempt(self, aid, res):
+        a = self.db.one("SELECT * FROM attempts WHERE id=?", aid)
+        t = self.db.one("SELECT * FROM tests WHERE id=?", a["test_id"])
+        st = res.get("status", "error")
+        summary = res.get("summary") or ""
+        if t["expect"] == "fail" and st in ("passed", "failed"):
+            st, summary = ("passed", f"failed as expected: {summary}") if st == "failed" else (
+                "failed", f"expected to fail, but passed: {summary}")
+        self.db.x("UPDATE attempts SET status=?, ended=?, summary=?, counts=?, failure=? WHERE id=?",
+                  st, now(), summary[:500], jdump(res.get("counts") or {}), (res.get("failure") or "")[:20000], aid)
+        self.refresh_test(t["id"])
+        t = self.db.one("SELECT * FROM tests WHERE id=?", t["id"])
+        p = self.db.one("SELECT * FROM plans WHERE id=?", t["plan_id"])
+        self.db.event("test", f"{p['name']}/{t['name']} #{a['n']}: {st} {summary[:120]}", uid=a["uid"],
+                      plan_id=p["id"], test_id=t["id"])
+        # every failure gets a base answer, automatically
+        if st in ("failed", "error", "timeout") and t["compare_with"] and not t["base_of"]:
+            self.queue_base(t, p)
+        self.check_plan_done(p["id"])
+
+    def queue_base(self, t, p):
+        bt = self.db.one("SELECT * FROM tests WHERE base_of=?", t["id"])
+        b = self.db.one("SELECT * FROM builds WHERE plan_id=? AND name=?", p["id"], t["compare_with"])
+        if bt:
+            if bt["status"] in ("queued", "running"):
+                return
+            if self.db.one("SELECT id FROM attempts WHERE test_id=? AND sha=? AND status NOT IN ('cancelled')",
+                           bt["id"], b["sha"]):
+                return   # base already answered for this base commit
+            self.queue_attempt(bt, b["id"])
+            return
+        spec = jload(t["spec"])
+        spec = dict(spec, build=t["compare_with"])
+        spec.pop("compare_with", None)
+        tid = self.db.x("INSERT INTO tests(plan_id, name, kind, spec, build_id, expect, base_of, status, priority, "
+                        "created, alone) VALUES (?,?,?,?,?,?,?,?,?,?,?)", p["id"], f"{t['name']}@{t['compare_with']}",
+                        t["kind"], jdump(spec), b["id"], t["expect"], t["id"], "queued", t["priority"], now(), t["alone"])
+        self.queue_attempt(self.db.one("SELECT * FROM tests WHERE id=?", tid), b["id"])
+
+    def refresh_test(self, tid):
+        atts = self.db.q("SELECT * FROM attempts WHERE test_id=? ORDER BY n", tid)
+        if not atts:
+            return
+        live = [a for a in atts if a["status"] in ("queued", "running", "starting")]
+        last = [a for a in atts if a["status"] not in ("cancelled",)]
+        if live:
+            st = "running" if any(a["status"] == "running" for a in live) else "queued"
+        elif not last:
+            st = "cancelled"
+        else:
+            st = last[-1]["status"]
+            # flaky: both results on the same commit
+            by_sha = {}
+            for a in last:
+                if a["status"] in ("passed", "failed"):
+                    by_sha.setdefault(a["sha"], set()).add(a["status"])
+            if any(len(v) == 2 for v in by_sha.values()) and last[-1]["sha"] in by_sha and len(by_sha[last[-1]["sha"]]) == 2:
+                st = "flaky"
+        self.db.x("UPDATE tests SET status=? WHERE id=?", st, tid)
+
+    def check_plan_done(self, pid):
+        busy = self.db.one("SELECT count(*) n FROM tests WHERE plan_id=? AND status IN ('queued','running','pending')", pid)
+        if busy["n"]:
+            return
+        p = self.db.one("SELECT * FROM plans WHERE id=?", pid)
+        if p["state"] == "done":
+            return
+        cnt = self.db.q("SELECT status, count(*) n FROM tests WHERE plan_id=? AND base_of IS NULL GROUP BY status", pid)
+        self.db.x("UPDATE plans SET state='done' WHERE id=?", pid)
+        self.db.event("plan-done", f"plan {p['name']} done: " + ", ".join(f"{r['n']} {r['status']}" for r in cnt),
+                      uid=p["uid"], plan_id=pid)
+
+    # ------------------------------------------------------------------ cleanup
+    def build_refs(self, bid):
+        return self.db.one("SELECT count(*) n FROM attempts WHERE build_id=? AND status IN ('queued','running','starting')",
+                           bid)["n"] + self.db.one("SELECT count(*) n FROM builds WHERE id=? AND status='building'", bid)["n"]
+
+    def cleanable_builds(self):
+        out = []
+        seen = set()
+        for b in self.db.q("SELECT b.*, c.name cname FROM builds b JOIN plans p ON b.plan_id=p.id JOIN clients c ON "
+                           "p.client_id=c.id WHERE b.deleted=0 AND b.path IS NOT NULL AND b.status IN ('ready','failed') "
+                           "ORDER BY b.built"):
+            if b["hold_until"] > now() or self.build_refs(b["id"]):
+                continue
+            tree = self.site.trees.get(b["tree"], {})
+            if tree.get("external_build") and b["path"] == tree["external_build"]:
+                continue        # never delete an external tree
+            # a path shared by several build rows: every one of them must be free
+            others = self.db.q("SELECT * FROM builds WHERE path=? AND deleted=0 AND id!=?", b["path"], b["id"])
+            if any(o["hold_until"] > now() or self.build_refs(o["id"]) for o in others):
+                continue
+            top = os.path.dirname(os.path.dirname(b["path"].rstrip("/")))   # .../<tree>-<sha>-<flavour>
+            if top in seen:
+                continue
+            seen.add(top)
+            out.append({"kind": "build", "id": b["id"], "path": top, "owner": f"{b['cname']}", "tree": b["tree"],
+                        "sha": b["sha"], "repo": tree.get("repo")})
+        return out
+
+    def cleanable_logs(self, req):
+        sql = ("SELECT a.*, t.name tname, c.name cname, c.user cuser FROM attempts a JOIN tests t ON a.test_id=t.id "
+               "JOIN plans p ON t.plan_id=p.id JOIN clients c ON p.client_id=c.id WHERE a.logs_deleted=0 AND "
+               "a.dir IS NOT NULL AND a.status NOT IN ('queued','running','starting') AND a.hold_until<?")
+        args = [now()]
+        if req.get("older_than_h"):
+            sql += " AND a.ended<?"
+            args.append(now() - float(req["older_than_h"]) * 3600)
+        if req.get("user"):
+            sql += " AND c.user=?"
+            args.append(req["user"])
+        if req.get("status"):
+            sql += " AND a.status=?"
+            args.append(req["status"])
+        if req.get("plan"):
+            sql += " AND p.name=?"
+            args.append(req["plan"])
+        rows = self.db.q(sql + " ORDER BY a.ended", *args)
+        out = []
+        for a in rows:
+            if req.get("bigger_than_mb") and du(a["dir"]) < float(req["bigger_than_mb"]) * 2**20:
+                continue
+            out.append({"kind": "logs", "id": a["id"], "path": a["dir"], "owner": f"{a['cuser']}/{a['cname']}"})
+        return out
+
+    def delete_item(self, it, by):
+        if it["kind"] == "build":
+            src = os.path.join(it["path"], "src")
+            if it.get("repo") and os.path.exists(os.path.join(src, ".git")):
+                subprocess.run(["git", "-c", "safe.directory=*", "-C", it["repo"], "worktree", "remove", "--force",
+                                src], capture_output=True)
+            shutil.rmtree(it["path"], ignore_errors=True)
+            self.db.x("UPDATE builds SET deleted=1, status='pending' WHERE path LIKE ?", it["path"] + "/%")
+        else:
+            # keep the small, useful part: the result and the failure excerpt stay in the database
+            shutil.rmtree(it["path"], ignore_errors=True)
+            self.db.x("UPDATE attempts SET logs_deleted=1 WHERE id=?", it["id"])
+        self.db.event("clean", f"{by} deleted {it['kind']} of {it['owner']}: {it['path']}")
+
+    def auto_clean(self):
+        floor = self.site["min_free_gb"] * 2**30
+        if shutil.disk_usage(self.site.disk_path).free >= floor:
+            return
+        order = self.cleanable_builds() + self.cleanable_logs({"status": "passed"}) + self.cleanable_logs({})
+        for it in order:
+            if shutil.disk_usage(self.site.disk_path).free >= floor * 1.2:
+                break
+            self.delete_item(it, by="cq (disk below the floor)")
+
+
+def du(path):
+    tot = 0
+    for dp, _, fs in os.walk(path):
+        for f in fs:
+            try:
+                tot += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return tot
+
+
+def read_json(p):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def terminate(proc):
+    try:
+        os.killpg(proc.pid, 15)
+    except ProcessLookupError:
+        pass
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        creds = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", creds)
+        try:
+            req = json.loads(self.rfile.readline())
+            fn = getattr(self.server.broker, "op_" + str(req.get("op")), None)
+            if not fn:
+                raise ValueError(f"unknown op {req.get('op')!r}")
+            with self.server.broker.lock:
+                rep = fn(uid, req)
+            rep["ok"] = True
+        except (ValueError, KeyError, planmod.PlanError) as e:
+            rep = {"ok": False, "error": str(e)}
+        except Exception as e:
+            traceback.print_exc()
+            rep = {"ok": False, "error": f"broker error: {e!r}"}
+        self.wfile.write((json.dumps(rep, default=str) + "\n").encode())
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def main():
+    site = Site()
+    br = Broker(site)
+    try:
+        os.unlink(site.socket)
+    except OSError:
+        pass
+    srv = Server(site.socket, Handler)
+    srv.broker = br
+    os.chmod(site.socket, 0o666)    # anyone may connect; identity comes from SO_PEERCRED
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    print(f"cq-broker: {'root' if br.root_mode else 'shared-identity'} mode, socket {site.socket}, db {site.db}",
+          flush=True)
+    import signal as _s
+    stop = {"now": False}
+
+    def _term(*_):
+        stop["now"] = True
+    _s.signal(_s.SIGTERM, _term)
+    _s.signal(_s.SIGINT, _term)
+    while not stop["now"]:
+        try:
+            br.tick()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(1)
+    # graceful: running steps finish; nothing new starts
+    print(f"cq-broker: stopping; waiting for {len(br.running)} running steps", flush=True)
+    while br.running:
+        with br.lock:
+            br.reap()
+        time.sleep(1)
+    srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,307 @@
+"""Executor: runs ONE step as the submitting user, and writes result.json next to its log.
+
+The broker starts it (as root: through systemd-run --uid in a per-user slice; in dev mode: directly), passing
+the path of a step.json it wrote into the attempt directory. Nothing here needs privileges.
+
+result.json: {status: passed|failed|error|timeout, rc, summary, counts: {ran, passed, failed, skipped,
+              skip_reasons: [...], failed_names: [...]}, failure: "<excerpt where it failed>"}
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+TAIL = 40
+
+
+class Step:
+    def __init__(self, path):
+        with open(path) as f:
+            self.s = json.load(f)
+        self.dir = os.path.dirname(os.path.abspath(path))
+        self.log_path = os.path.join(self.dir, "step.log")
+        self.log = open(self.log_path, "a", buffering=1)
+        self.deadline = time.time() + self.s.get("timeout", 3600)
+
+    def say(self, msg):
+        self.log.write(f"### {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC {msg}\n")
+
+    def run(self, cmd, cwd, env=None, shell=False, timeout=None):
+        """Run a command in its own session, output to step.log. Returns (rc, timed_out)."""
+        self.say(f"$ {cmd if shell else ' '.join(cmd)}   (in {cwd})")
+        e = dict(os.environ)
+        e.update(env or {})
+        left = max(10, (timeout or self.deadline - time.time()))
+        p = subprocess.Popen(cmd if not shell else ["bash", "-c", cmd], cwd=cwd, env=e, stdout=self.log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            rc = p.wait(timeout=left)
+            to = False
+        except subprocess.TimeoutExpired:
+            rc, to = -15, True
+        # the step's whole session goes: daemons a test forgot (or a killed test's) must not outlive it
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(p.pid, sig)
+            except ProcessLookupError:
+                break
+            time.sleep(2 if sig == signal.SIGTERM else 0)
+        if to:
+            self.say(f"TIMEOUT after {int(left)} s")
+        else:
+            self.say(f"rc={rc}")
+        return rc, to
+
+    def text(self):
+        with open(self.log_path, errors="replace") as f:
+            return f.read()
+
+    def tail(self, n=TAIL):
+        return "\n".join(self.text().splitlines()[-n:])
+
+
+def ceph_env(build_dir, extra=None):
+    """The environment qa/run-standalone.sh and vstart.sh give: the build's binaries and Python first.
+    (Without it, `ceph` loads the host's installed bindings and rejects new commands: 2026-11-25.)"""
+    src = os.path.dirname(build_dir.rstrip("/"))
+    pp = [os.path.join(src, "src/pybind"), os.path.join(build_dir, "lib/cython_modules/lib.3"),
+          os.path.join(src, "src/python-common")]
+    e = {
+        "PATH": f"{build_dir}/bin:{os.environ.get('PATH', '/usr/bin:/bin')}:/sbin:/usr/sbin",
+        "LD_LIBRARY_PATH": f"{build_dir}/lib",
+        "PYTHONPATH": ":".join(pp),
+        "CEPH_ROOT": src, "CEPH_LIB": f"{build_dir}/lib", "CEPH_BIN": f"{build_dir}/bin", "LOCALRUN": "yes",
+    }
+    e.update(extra or {})
+    return e
+
+
+# ---------------------------------------------------------------- builds
+def do_build(st):
+    s = st.s
+    tree = s["tree_cfg"]
+    if tree.get("external_build"):
+        bdir = tree["external_build"]
+        src = os.path.dirname(bdir.rstrip("/"))
+        head = subprocess.run(["git", "-c", "safe.directory=*", "-C", src, "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        if head != s["sha"]:
+            return {"status": "error", "summary": f"external build {bdir} is at {head[:11]}, not {s['sha'][:11]}; "
+                    "cq does not switch external trees", "path": bdir}
+        if not tree.get("build", True):
+            return {"status": "passed", "summary": f"external build {bdir} at {head[:11]} used as-is", "path": bdir}
+        return ninja(st, bdir, src, tree, incremental_only=True)
+    top = s["build_path"]
+    src = os.path.join(top, "src")
+    bdir = os.path.join(src, "build")
+    if not os.path.exists(os.path.join(src, ".git")):
+        os.makedirs(top, exist_ok=True)
+        # a worktree directory deleted by hand (or by another user's cleanup) stays registered until pruned
+        st.run(["git", "-c", "safe.directory=*", "-C", tree["repo"], "worktree", "prune"], cwd=top)
+        rc, _ = st.run(["git", "-c", "safe.directory=*", "-C", tree["repo"], "worktree", "add", "--detach", src,
+                        s["sha"]], cwd=top)
+        if rc:
+            return {"status": "error", "summary": "git worktree add failed", "failure": st.tail()}
+        if tree.get("submodules", True) and os.path.exists(os.path.join(src, ".gitmodules")):
+            rc, _ = st.run(["git", "submodule", "update", "--init", "--recursive", "--jobs", "8"], cwd=src)
+            if rc:
+                return {"status": "error", "summary": "submodule update failed", "failure": st.tail()}
+    r = ninja(st, bdir, src, tree)
+    r["path"] = bdir
+    return r
+
+
+def configure(st, bdir, src, tree, env):
+    os.makedirs(bdir, exist_ok=True)
+    args = ["cmake", "-G", "Ninja", "-S", src, "-B", bdir, *tree.get("cmake_args", [])]
+    if tree.get("env_script"):
+        cmd = f". {tree['env_script']} && " + " ".join(sh(a) for a in args)
+        return st.run(cmd, cwd=bdir, env=env, shell=True)
+    return st.run(args, cwd=bdir, env=env)
+
+
+def sh(a):
+    return "'" + a.replace("'", "'\\''") + "'" if re.search(r"[^\w@%+=:,./-]", a) else a
+
+
+def ninja(st, bdir, src, tree, incremental_only=False):
+    s = st.s
+    env = {"CCACHE_DIR": s["ccache_dir"], "CCACHE_UMASK": "000", "CCACHE_BASEDIR": src}
+    fresh = not os.path.exists(os.path.join(bdir, "build.ninja"))
+    for attempt in (1, 2):
+        if not os.path.exists(os.path.join(bdir, "build.ninja")):
+            rc, to = configure(st, bdir, src, tree, env)
+            if rc:
+                return {"status": "timeout" if to else "failed", "summary": "cmake failed",
+                        "failure": excerpt_build(st.text())}
+        targets = tree.get("targets") or ["all"]
+        cmd = ["nice", "-n", "5", "ninja", f"-j{s.get('jobs', 8)}", "-k", "0", *targets]
+        if tree.get("env_script"):
+            rc, to = st.run(f". {tree['env_script']} && " + " ".join(cmd), cwd=bdir, env=env, shell=True)
+        else:
+            rc, to = st.run(cmd, cwd=bdir, env=env)
+        if rc == 0:
+            return {"status": "passed", "summary": f"built {s['sha'][:11]} ({'fresh' if fresh else 'incremental'}"
+                    f"{', after a clean retry' if attempt == 2 else ''})"}
+        if to:
+            return {"status": "timeout", "summary": "build timed out", "failure": excerpt_build(st.text())}
+        failed = re.findall(r"^FAILED: (\S+)", st.text(), re.M)
+        if attempt == 1 and not fresh and not incremental_only:
+            st.say(f"incremental build failed ({len(failed)} targets); retrying once from a clean build dir")
+            shutil.rmtree(bdir, ignore_errors=True)
+            fresh = True
+            continue
+        return {"status": "failed", "summary": f"ninja rc={rc}, {len(failed)} failed targets",
+                "counts": {"failed_names": failed[:50]}, "failure": excerpt_build(st.text())}
+
+
+def excerpt_build(text):
+    lines = text.splitlines()
+    for i, l in enumerate(lines):
+        if l.startswith("FAILED: ") or " error: " in l or "CMake Error" in l:
+            return "\n".join(lines[max(0, i - 2):i + 25])
+    return "\n".join(lines[-TAIL:])
+
+
+# ---------------------------------------------------------------- tests
+def do_shell(st):
+    s, t = st.s, st.s["test"]
+    cwd = {"build": s["build_dir"], "src": s["src_dir"], "run": st.dir}[t.get("cwd", "build")]
+    env = ceph_env(s["build_dir"], dict(t.get("env") or {}, CQ_RUN_DIR=st.dir, CQ_PORT_BASE=str(s["port_base"])))
+    rc, to = st.run(t["cmd"], cwd=cwd, env=env, shell=True)
+    status = "timeout" if to else ("passed" if rc == 0 else "failed")
+    return {"status": status, "rc": rc, "summary": f"rc={rc}", "failure": None if rc == 0 else st.tail()}
+
+
+def do_ctest(st):
+    s, t = st.s, st.s["test"]
+    cmd = ["ctest", "--output-on-failure", "-j", str(t.get("jobs", 8)), "--timeout", str(t.get("test_timeout", 1800))]
+    if t.get("regex"):
+        cmd += ["-R", t["regex"]]
+    if t.get("exclude"):
+        cmd += ["-E", t["exclude"]]
+    rc, to = st.run(cmd, cwd=s["build_dir"], env=ceph_env(s["build_dir"], t.get("env")))
+    text = st.text()
+    m = re.search(r"(\d+)% tests passed, (\d+) tests? failed out of (\d+)", text)
+    if not m:
+        if "No tests were found" in text:
+            return {"status": "error", "rc": rc, "summary": "ctest found no tests matching the filter",
+                    "counts": {"ran": 0}}
+        return {"status": "timeout" if to else "error", "rc": rc, "summary": "no ctest summary", "failure": st.tail()}
+    failed, total = int(m.group(2)), int(m.group(3))
+    names = re.findall(r"^\s*\d+ - (\S+) \((?:Failed|Timeout|SEGFAULT|Subprocess aborted|Not Run|Child aborted)",
+                       text, re.M)
+    counts = {"ran": total, "passed": total - failed, "failed": failed, "failed_names": names}
+    if total == 0:
+        return {"status": "error", "rc": rc, "summary": "0 tests ran", "counts": counts}
+    st_ = "timeout" if to else ("passed" if failed == 0 and rc == 0 else "failed")
+    fail = None
+    if failed:
+        first = names[0] if names else None
+        fail = section(text, rf"Start\s+\d+: {re.escape(first)}\b", 60) if first else st.tail()
+    return {"status": st_, "rc": rc, "summary": f"{total - failed}/{total} passed" + (
+        f"; failed: {', '.join(names[:8])}" if names else ""), "counts": counts, "failure": fail}
+
+
+def do_gtest(st):
+    s, t = st.s, st.s["test"]
+    binary = t["binary"] if os.path.isabs(t["binary"]) else os.path.join(s["build_dir"], "bin", t["binary"])
+    cmd = [binary, *t.get("args", [])]
+    if t.get("filter"):
+        cmd.append(f"--gtest_filter={t['filter']}")
+    if t.get("repeat"):
+        cmd.append(f"--gtest_repeat={t['repeat']}")
+    rc, to = st.run(cmd, cwd=st.dir, env=ceph_env(s["build_dir"], t.get("env")))
+    text = st.text()
+    ran = sum(int(x) for x in re.findall(r"^\[=+\] (\d+) tests? from \d+ test (?:suites?|cases?) ran", text, re.M))
+    passed = sum(int(x) for x in re.findall(r"^\[  PASSED  \] (\d+) tests?", text, re.M))
+    skipped = sum(int(x) for x in re.findall(r"^\[  SKIPPED \] (\d+) tests?, listed below", text, re.M))
+    failed_names = sorted(set(re.findall(r"^\[  FAILED  \] ([\w/.]+)", text, re.M)) - {"1"})
+    failed_names = [n for n in failed_names if not n.isdigit()]
+    skipped_names = sorted(set(re.findall(r"^\[  SKIPPED \] ([\w/.]+(?:, where GetParam\(\) = .*)?)\s*$", text, re.M)))
+    # gtest prints "<file>:<line>: Skipped" and the GTEST_SKIP() message on the next line
+    reasons = sorted(set(m.strip() for m in re.findall(r": Skipped\s*\n(.+)", text)))[:20]
+    counts = {"ran": ran, "passed": passed, "failed": len(failed_names), "skipped": skipped,
+              "failed_names": failed_names, "skipped_names": skipped_names[:50], "skip_reasons": reasons}
+    if to:
+        return {"status": "timeout", "rc": rc, "summary": "timed out", "counts": counts, "failure": st.tail()}
+    if ran == 0:
+        # a filter that matched nothing, or a binary with the tests compiled out, is not a pass
+        return {"status": "error", "rc": rc, "summary": "0 tests ran (filter matched nothing, or the tests are "
+                "not built)", "counts": counts, "failure": st.tail()}
+    ok = rc == 0 and not failed_names
+    fail = None
+    if not ok:
+        m = re.search(r"^.*: Failure$", text, re.M) or re.search(r"FAILED ceph_assert|Caught signal", text)
+        fail = section_at(text, m.start(), 25) if m else st.tail()
+    summ = f"{passed}/{ran} passed" + (f", {skipped} skipped" if skipped else "") + (
+        f"; failed: {', '.join(failed_names[:6])}" if failed_names else "") + ("" if rc in (0, 1) else f"; rc={rc}")
+    return {"status": "passed" if ok else "failed", "rc": rc, "summary": summ, "counts": counts, "failure": fail}
+
+
+def do_standalone(st):
+    s, t = st.s, st.s["test"]
+    bdir = s["build_dir"]
+    script_src = s.get("script_src_dir") or s["src_dir"]
+    path = os.path.join(script_src, "qa/standalone", t["script"])
+    if not os.path.exists(path):
+        return {"status": "error", "summary": f"no such script {t['script']} in {script_src}"}
+    funcs = t.get("functions") or ([t["function"]] if t.get("function") else [])
+    if script_src != s["src_dir"]:
+        # a script from another build (e.g. base code + the branch's test): it must still source this build's
+        # ceph-helpers.sh, which it does through $CEPH_ROOT.
+        st.say(f"script from {script_src}, run against {bdir}")
+    rc, to = st.run(["bash", "-x", path, *funcs], cwd=bdir,
+                    env=ceph_env(bdir, dict(t.get("env") or {}, CQ_PORT_BASE=str(s["port_base"]))))
+    text = st.text()
+    fail_at = re.findall(r"^\S+\.sh:\d+: (TEST_\w+):\s+return 1", text, re.M)
+    crash = sum(1 for l in text.splitlines() if re.search(r"Caught signal|FAILED ceph_assert", l)
+                and not re.search(r"\bgrep\b", l))
+    status = "timeout" if to else ("passed" if rc == 0 else "failed")
+    fail = None
+    if status != "passed":
+        m = re.search(r"^\S+\.sh:\d+: TEST_\w+:\s+return 1", text, re.M)
+        fail = section_at(text, m.start(), 30, before=True) if m else st.tail()
+    summ = f"rc={rc}" + (f", failed in {fail_at[0]}" if fail_at else "") + (f", {crash} crash/assert lines" if crash else "")
+    return {"status": status, "rc": rc, "summary": summ, "counts": {"crash_lines": crash, "failed_names": fail_at[:5]},
+            "failure": fail}
+
+
+def section(text, pattern, n):
+    m = re.search(pattern, text)
+    return section_at(text, m.start(), n) if m else None
+
+
+def section_at(text, pos, n, before=False):
+    lines = text[:pos].count("\n")
+    all_ = text.splitlines()
+    a = max(0, lines - (n if before else 3))
+    b = lines + (3 if before else n)
+    return "\n".join(l[:300] for l in all_[a:b])
+
+
+KIND_FN = {"build": do_build, "shell": do_shell, "ctest": do_ctest, "gtest": do_gtest, "standalone": do_standalone}
+
+
+def main(path):
+    st = Step(path)
+    st.say(f"cq executor: {st.s['kind']} as uid {os.getuid()}")
+    try:
+        r = KIND_FN[st.s["kind"]](st)
+    except Exception as e:  # the harness failed, not the test
+        import traceback
+        st.log.write(traceback.format_exc())
+        r = {"status": "error", "summary": f"executor error: {e!r}"[:300], "failure": st.tail()}
+    r.setdefault("counts", {})
+    with open(os.path.join(st.dir, "result.json.tmp"), "w") as f:
+        json.dump(r, f)
+    os.rename(os.path.join(st.dir, "result.json.tmp"), os.path.join(st.dir, "result.json"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))
