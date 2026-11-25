@@ -23,13 +23,14 @@ import time
 import traceback
 
 from . import plan as planmod
+from . import review as reviewmod
 from .config import Site
 from .db import DB, jdump, jload
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXECUTOR = os.path.join(HERE, "executor.py")
 AUTO_NAME = re.compile(r"^(host|session|chat|claude)?[-_ ]?\d+$|^[0-9a-f]{8}-[0-9a-f-]{27}$|^\s*$", re.I)
-DONE = ("passed", "failed", "error", "timeout", "cancelled", "blocked", "flaky", "skipped")
+DONE = ("passed", "failed", "error", "timeout", "cancelled", "blocked", "flaky", "skipped", "known-fail")
 
 
 def now():
@@ -147,6 +148,9 @@ class Broker:
                 self.db.x("UPDATE clients SET name=? WHERE id=?", name, old["id"])
                 self.db.event("client", f"{req['was']!r} renamed to {name!r}", uid=uid)
         c = self.client(uid, name, create=True)
+        if req.get("role"):
+            self.db.x("UPDATE clients SET role=? WHERE id=?", req["role"], c["id"])
+            c = self.db.one("SELECT * FROM clients WHERE id=?", c["id"])
         plans = self.plan_rows(c["id"])
         return {"client": c, "plans": plans, "mode": "root" if self.root_mode else "shared-identity",
                 "site": {"trees": {k: {"toolchain": v["toolchain"], "external": bool(v["external_build"])}
@@ -156,8 +160,298 @@ class Broker:
 
     def op_submit(self, uid, req):
         c = self.client(uid, req.get("name"))
-        pid = planmod.load_into_db(self.db, self.site, c, req["spec"], priority=int(req.get("priority", 2)))
-        return {"plan_id": pid, "plan": self.plan_detail(pid)}
+        spec = req["spec"]
+        old = self.db.one("SELECT * FROM plans WHERE client_id=? AND name=?", c["id"], (spec or {}).get("name"))
+        carried = {}
+        if old and req.get("replace"):
+            ran = self.db.one("SELECT count(*) n FROM attempts a JOIN tests t ON a.test_id=t.id WHERE t.plan_id=? AND "
+                              "a.status NOT IN ('queued')", old["id"])["n"]
+            if ran:
+                raise ValueError(f"plan {old['name']} has already run tests; give the new plan another name")
+            carried = (jload(old["review"], {}) or {}).get("answers", {})
+            self.delete_plan(old["id"])
+        pid = planmod.load_into_db(self.db, self.site, c, spec, priority=int(req.get("priority", 2)))
+        rv = self.start_review(pid, c, carried)
+        return {"plan_id": pid, "plan": self.plan_detail(pid), "review": rv}
+
+    def delete_plan(self, pid):
+        tids = [r["id"] for r in self.db.q("SELECT id FROM tests WHERE plan_id=?", pid)]
+        for tid in tids:
+            self.db.x("DELETE FROM attempts WHERE test_id=?", tid)
+        self.db.x("DELETE FROM tests WHERE plan_id=?", pid)
+        self.db.x("DELETE FROM builds WHERE plan_id=?", pid)
+        self.db.x("DELETE FROM plans WHERE id=?", pid)
+
+    # ------------------------------------------------------------------ review
+    def start_review(self, pid, c, carried=None):
+        """cq questions the submitting agent before anything runs (see review.py). Answers carried over from a
+        replaced plan count when the question is the same."""
+        p = self.db.one("SELECT * FROM plans WHERE id=?", pid)
+        spec = jload(p["spec"])
+        rcfg = spec.get("review") or {}
+        if rcfg.get("skip"):
+            # allowed, but on the record: the reason shows with the plan
+            rv = {"questions": [], "answers": {}, "skipped": str(rcfg["skip"])}
+            self.db.x("UPDATE plans SET review=? WHERE id=?", jdump(rv), pid)
+            return rv
+        resolved = {b["name"]: (b["tree"], b["sha"]) for b in self.db.q("SELECT * FROM builds WHERE plan_id=?", pid)}
+        qs = reviewmod.questions(spec, resolved, lambda tree: planmod.tree_repo(self.site, tree))
+        answers = {q["id"]: (carried or {}).get(q["id"]) for q in qs if (carried or {}).get(q["id"])}
+        for q in qs:
+            a = (spec.get("review") or {}).get("answers", {}).get(q["id"])
+            if a:
+                answers[q["id"]] = a
+        rv = {"questions": qs, "answers": answers, "peer": rcfg.get("peer"), "peer_state": None}
+        self.db.x("UPDATE plans SET review=? WHERE id=?", jdump(rv), pid)
+        self.advance_review(pid)
+        return jload(self.db.one("SELECT review FROM plans WHERE id=?", pid)["review"])
+
+    def advance_review(self, pid):
+        p = self.db.one("SELECT * FROM plans WHERE id=?", pid)
+        rv = jload(p["review"], {})
+        open_q = [q for q in rv.get("questions", []) if not rv.get("answers", {}).get(q["id"])]
+        if open_q:
+            self.db.x("UPDATE plans SET state='review' WHERE id=?", pid)
+            return
+        if rv.get("peer") and rv.get("peer_state") not in ("approved", "timed-out"):
+            if rv.get("peer_state") != "asked":
+                self.ask_peer(p, rv)
+            self.db.x("UPDATE plans SET state='peer-review' WHERE id=?", pid)
+            return
+        if p["state"] in ("review", "peer-review"):
+            self.db.x("UPDATE plans SET state='active' WHERE id=?", pid)
+            self.db.event("plan", f"plan {p['name']} reviewed: running", uid=p["uid"], plan_id=pid)
+
+    def ask_peer(self, p, rv):
+        owner = self.db.one("SELECT * FROM clients WHERE id=?", p["client_id"])
+        peer = self.find_client(rv["peer"])
+        if not peer:
+            rv["peer_state"] = "timed-out"
+            rv["peer_note"] = f"no chat named {rv['peer']!r} has run cq hello: running without a peer review"
+            self.db.x("UPDATE plans SET review=? WHERE id=?", jdump(rv), p["id"])
+            return
+        body = (reviewmod.summary(p["name"], jload(p["spec"]), rv) +
+                f"\n\nPlease review this plan. Approve it with:\n  cq approve '{owner['user']}/{owner['name']}' "
+                f"{p['name']}\nor ask for changes with:\n  cq approve '{owner['user']}/{owner['name']}' {p['name']} "
+                "--changes 'what is missing'\n(or reply to this message to discuss).")
+        self.send_message(owner, peer, f"review request: plan {p['name']}", body, plan_id=p["id"])
+        rv["peer_state"], rv["peer_asked"] = "asked", now()
+        self.db.x("UPDATE plans SET review=? WHERE id=?", jdump(rv), p["id"])
+
+    def op_answer(self, uid, req):
+        """Answers to cq's questions: {question id: answer}. An answer says what you changed or why not; it is
+        kept with the plan, where the user sees it."""
+        c, p = self.plan_for(uid, req)
+        rv = jload(p["review"], {})
+        ids = {q["id"] for q in rv.get("questions", [])}
+        for k, v in (req.get("answers") or {}).items():
+            if k not in ids:
+                raise ValueError(f"no question {k!r}; the questions are: {', '.join(sorted(ids))}")
+            if len(str(v).strip()) < 10:
+                raise ValueError(f"answer {k!r} is too short: say what you changed, or why not")
+            rv.setdefault("answers", {})[k] = str(v).strip()
+        self.db.x("UPDATE plans SET review=? WHERE id=?", jdump(rv), p["id"])
+        self.advance_review(p["id"])
+        p = self.db.one("SELECT * FROM plans WHERE id=?", p["id"])
+        return {"state": p["state"], "review": jload(p["review"])}
+
+    def op_approve(self, uid, req):
+        """A peer chat's verdict on a plan it was asked to review."""
+        me = self.client(uid, req.get("name"))
+        owner = self.find_client(req.get("owner"))
+        if not owner:
+            raise ValueError(f"no chat {req.get('owner')!r}")
+        p = self.db.one("SELECT * FROM plans WHERE client_id=? AND name=?", owner["id"], req.get("plan"))
+        if not p:
+            raise ValueError(f"{req.get('owner')} has no plan {req.get('plan')!r}")
+        rv = jload(p["review"], {})
+        if self.find_client(rv.get("peer") or "") is None or self.find_client(rv["peer"])["id"] != me["id"]:
+            raise ValueError("you are not this plan's reviewer")
+        if req.get("changes"):
+            n = sum(1 for q in rv.get("questions", []) if q["id"].startswith("peer-")) + 1
+            rv["questions"].append({"id": f"peer-{n}", "text": f"{me['name']} asks: {req['changes']}"})
+            rv["peer_state"] = None
+            self.send_message(me, owner, f"plan {p['name']}: changes requested", req["changes"], plan_id=p["id"])
+        else:
+            rv["peer_state"] = "approved"
+            rv["peer_note"] = f"approved by {me['user']}/{me['name']}" + (f": {req['comment']}" if req.get("comment") else "")
+            self.send_message(me, owner, f"plan {p['name']}: approved", req.get("comment") or "approved", plan_id=p["id"])
+        self.db.x("UPDATE plans SET review=? WHERE id=?", jdump(rv), p["id"])
+        self.advance_review(p["id"])
+        return {"state": self.db.one("SELECT state FROM plans WHERE id=?", p["id"])["state"]}
+
+    def peer_timeouts(self):
+        for p in self.db.q("SELECT * FROM plans WHERE state='peer-review'"):
+            rv = jload(p["review"], {})
+            limit = self.site.get("peer_review_hours", 2) * 3600
+            if rv.get("peer_asked") and now() - rv["peer_asked"] > limit:
+                rv["peer_state"] = "timed-out"
+                rv["peer_note"] = f"{rv.get('peer')} did not answer within {limit // 3600} h: running without it"
+                self.db.x("UPDATE plans SET review=? WHERE id=?", jdump(rv), p["id"])
+                self.advance_review(p["id"])
+
+    # ------------------------------------------------------------------ messages between chats
+    def find_client(self, who):
+        """'user/name' or a name (unique across users)."""
+        if not who:
+            return None
+        if "/" in who:
+            user, _, name = who.partition("/")
+            return self.db.one("SELECT * FROM clients WHERE user=? AND name=?", user, name)
+        rows = self.db.q("SELECT * FROM clients WHERE name=?", who)
+        if len(rows) > 1:
+            raise ValueError(f"several users have a chat named {who!r}: say user/name")
+        return rows[0] if rows else None
+
+    def send_message(self, frm, to, subject, body, re_id=None, plan_id=None):
+        thread = None
+        if re_id:
+            m = self.db.one("SELECT * FROM messages WHERE id=?", re_id)
+            thread = m["thread"] or m["id"] if m else None
+        mid = self.db.x("INSERT INTO messages(ts, from_client, to_client, thread, subject, body, plan_id) VALUES "
+                        "(?,?,?,?,?,?,?)", now(), frm["id"], to["id"], thread, subject, body, plan_id)
+        if not thread:
+            self.db.x("UPDATE messages SET thread=? WHERE id=?", mid, mid)
+        return mid
+
+    def op_msg_send(self, uid, req):
+        me = self.client(uid, req.get("name"))
+        to = self.find_client(req.get("to"))
+        if not to:
+            raise ValueError(f"no chat {req.get('to')!r} has run cq hello (cq chats lists them)")
+        if not (req.get("body") or "").strip():
+            raise ValueError("empty message")
+        subj = req.get("subject")
+        if req.get("re"):
+            m = self.db.one("SELECT * FROM messages WHERE id=? AND (to_client=? OR from_client=?)", int(req["re"]),
+                            me["id"], me["id"])
+            if not m:
+                raise ValueError(f"no message {req['re']} of yours")
+            subj = subj or ("re: " + m["subject"] if not m["subject"].startswith("re: ") else m["subject"])
+        mid = self.send_message(me, to, subj or "(no subject)", req["body"], re_id=req.get("re"))
+        return {"id": mid}
+
+    def msg_row(self, m):
+        f = self.db.one("SELECT user, name FROM clients WHERE id=?", m["from_client"])
+        t = self.db.one("SELECT user, name FROM clients WHERE id=?", m["to_client"])
+        return dict(m, frm=f"{f['user']}/{f['name']}", to=f"{t['user']}/{t['name']}")
+
+    def op_msg_inbox(self, uid, req):
+        me = self.client(uid, req.get("name"))
+        rows = self.db.q("SELECT * FROM messages WHERE to_client=?" + (" AND read=0" if not req.get("all") else "") +
+                         " ORDER BY id", me["id"])
+        out = [self.msg_row(m) for m in rows]
+        if not req.get("peek"):
+            self.db.x("UPDATE messages SET read=? WHERE to_client=? AND read=0", now(), me["id"])
+        return {"messages": out}
+
+    def op_msg_thread(self, uid, req):
+        me = self.client(uid, req.get("name"))
+        m = self.db.one("SELECT * FROM messages WHERE id=? AND (to_client=? OR from_client=?)", int(req["id"]), me["id"],
+                        me["id"])
+        if not m:
+            raise ValueError("no such message of yours")
+        return {"messages": [self.msg_row(x) for x in self.db.q("SELECT * FROM messages WHERE thread=? ORDER BY id",
+                                                                 m["thread"])]}
+
+    def op_chats(self, uid, req):
+        return {"chats": self.db.q("SELECT user, name, role, last_seen FROM clients ORDER BY last_seen DESC")}
+
+    # ------------------------------------------------------------------ feature requests
+    def tester(self):
+        """The tester agent that is running: a chat with role tester, seen in the last hour."""
+        return self.db.one("SELECT * FROM clients WHERE role='tester' AND last_seen>? ORDER BY last_seen DESC",
+                           now() - 3600)
+
+    def op_feature_request(self, uid, req):
+        me = self.client(uid, req.get("name"))
+        title, body = (req.get("title") or "").strip(), (req.get("body") or "").strip()
+        if len(title) < 8 or len(body) < 30:
+            raise ValueError("give a --title, and a body that says what you need and why (what you couldn't do)")
+        fid = self.db.x("INSERT INTO features(ts, client_id, title, body, updated) VALUES (?,?,?,?,?)", now(), me["id"],
+                        title, body, now())
+        t = self.tester()
+        if t:
+            self.send_message(me, t, f"feature request #{fid}: {title}", body + f"\n\n(cq feature list -v; ask your "
+                              f"human before you implement it: cq feature approve {fid} --note 'approved by <who>')")
+        self.db.event("feature", f"{me['user']}/{me['name']} requested feature #{fid}: {title}", uid=uid)
+        return {"id": fid, "tester": f"{t['user']}/{t['name']}" if t else None}
+
+    def op_feature_list(self, uid, req):
+        me = self.client(uid, req.get("name"))
+        rows = self.db.q("SELECT f.*, c.user, c.name cname FROM features f JOIN clients c ON f.client_id=c.id " +
+                         ("" if req.get("all") else "WHERE f.state NOT IN ('done','declined') ") + "ORDER BY f.id")
+        return {"features": [dict(r, frm=f"{r['user']}/{r['cname']}", notes=jload(r["notes"], [])) for r in rows]}
+
+    FEATURE_STATES = {"approve": "approved", "start": "in-progress", "done": "done", "decline": "declined", "note": None}
+
+    def op_feature_update(self, uid, req):
+        """The tester moves a request along. 'approve' records the human's permission: the tester must have it
+        (from its human, in its chat) before it implements anything."""
+        me = self.client(uid, req.get("name"))
+        if me.get("role") != "tester":
+            raise ValueError("only the tester agent (cq hello --role tester) updates feature requests")
+        f = self.db.one("SELECT * FROM features WHERE id=?", int(req["id"] or 0))
+        if not f:
+            raise ValueError(f"no feature request #{req.get('id')}")
+        act = req.get("action")
+        note = (req.get("note") or "").strip()
+        if act == "approve" and len(note) < 8:
+            raise ValueError("say who gave permission: --note 'approved by <the human>, <when>'")
+        if act in ("start", "done") and f["state"] not in ("approved", "in-progress"):
+            raise ValueError(f"#{f['id']} is {f['state']}: it needs its human's approval first (cq feature approve)")
+        state = self.FEATURE_STATES[act] or f["state"]
+        notes = jload(f["notes"], []) + [f"{time.strftime('%m-%d %H:%M', time.gmtime())} {act}: {note}".strip()]
+        self.db.x("UPDATE features SET state=?, notes=?, updated=? WHERE id=?", state, jdump(notes), now(), f["id"])
+        owner = self.db.one("SELECT * FROM clients WHERE id=?", f["client_id"])
+        self.send_message(me, owner, f"feature #{f['id']} ({f['title']}): {state}", note or state)
+        self.db.event("feature", f"feature #{f['id']} {state}: {note[:100]}", uid=uid)
+        return {"state": state}
+
+    # ------------------------------------------------------------------ priority, eta
+    def op_priority(self, uid, req):
+        _, p = self.plan_for(uid, req)
+        pr = int(req["priority"])
+        if not 0 <= pr <= 4:
+            raise ValueError("priority is 0 (urgent) .. 4 (background)")
+        self.db.x("UPDATE plans SET priority=? WHERE id=?", pr, p["id"])
+        self.db.x("UPDATE tests SET priority=? WHERE plan_id=?", pr, p["id"])
+        return {"priority": pr}
+
+    def op_eta(self, uid, req):
+        """A rough forecast: queued attempts in dispatch order on max_steps slots, each lasting what that test
+        took last time (else the median of its kind), running ones finishing on the same estimate."""
+        hist = {}
+        for r in self.db.q("SELECT t.name, t.kind, a.started, a.ended FROM attempts a JOIN tests t ON a.test_id=t.id "
+                           "WHERE a.ended IS NOT NULL AND a.started IS NOT NULL AND a.status IN ('passed','failed')"):
+            hist.setdefault(("n", r["name"]), []).append(r["ended"] - r["started"])
+            hist.setdefault(("k", r["kind"]), []).append(r["ended"] - r["started"])
+
+        def est(name, kind):
+            v = hist.get(("n", name)) or hist.get(("k", kind)) or [600]
+            return sorted(v)[len(v) // 2]
+        slots = []
+        for key, r in self.running.items():
+            if key[0] == "a":
+                a = self.db.one("SELECT t.name, t.kind FROM attempts a JOIN tests t ON a.test_id=t.id WHERE a.id=?", key[1])
+                slots.append(r["started"] + est(a["name"], a["kind"]))
+            else:
+                slots.append(r["started"] + 1800)
+        slots += [now()] * max(0, self.site["max_steps"] - len(slots))
+        slots.sort()
+        queued = self.db.q("SELECT a.*, t.name tname, t.kind, t.priority tprio, t.plan_id FROM attempts a JOIN tests t "
+                           "ON a.test_id=t.id JOIN plans p ON t.plan_id=p.id WHERE a.status='queued' AND "
+                           "p.state='active' ORDER BY t.priority, a.queued")
+        _, p = self.plan_for(uid, req) if req.get("plan") else (None, None)
+        out = []
+        for a in queued:
+            start = max(slots[0], now())
+            end = start + est(a["tname"], a["kind"])
+            slots[0] = end
+            slots.sort()
+            if p is None or a["plan_id"] == p["id"]:
+                out.append({"test": a["tname"], "start": start, "end": end})
+        return {"eta": out, "done": max([o["end"] for o in out], default=now())}
 
     def op_plans(self, uid, req):
         c = self.client(uid, req.get("name"))
@@ -374,7 +668,8 @@ class Broker:
                           "compare_with": t["compare_with"], "base_of": t["base_of"], "verdict": self.verdict(t),
                           "build": next((b["name"] for b in builds if b["id"] == t["build_id"]), None),
                           "attempts": atts, "base_test": base})
-        return {"name": p["name"], "goal": p["goal"], "state": p["state"], "builds": builds, "tests": tests}
+        return {"name": p["name"], "goal": p["goal"], "state": p["state"], "builds": builds, "tests": tests,
+                "priority": p["priority"], "review": jload(p["review"], {})}
 
     def verdict(self, t):
         if t["base_of"] or t["status"] not in ("failed", "error", "timeout"):
@@ -405,7 +700,9 @@ class Broker:
                 continue
             if name and not all_ and not (mine and c["name"] == name):
                 continue
-            out.append(f"{c['user']} / {c['name']}")
+            unread = self.db.one("SELECT count(*) n FROM messages WHERE to_client=? AND read=0", c["id"])["n"]
+            out.append(f"{c['user']} / {c['name']}" + (f"   [{unread} unread message(s): cq msg inbox]" if unread and mine
+                                                         else ""))
             for p in plans:
                 tests = self.db.q("SELECT * FROM tests WHERE plan_id=? ORDER BY id", p["id"])
                 cnt = {}
@@ -413,7 +710,14 @@ class Broker:
                     if not t["base_of"]:
                         cnt[t["status"]] = cnt.get(t["status"], 0) + 1
                 summ = "  ".join(f"{k} {v}" for k, v in sorted(cnt.items()))
-                out.append(f"  {p['name']}  [{p['state']}]  {summ}")
+                rv = jload(p["review"], {})
+                open_q = [q["id"] for q in rv.get("questions", []) if not rv.get("answers", {}).get(q["id"])]
+                extra = ""
+                if p["state"] == "review":
+                    extra = f"  waiting for answers to {len(open_q)} question(s): cq show {p['name']}"
+                elif p["state"] == "peer-review":
+                    extra = f"  waiting for {rv.get('peer')}'s review"
+                out.append(f"  {p['name']}  [{p['state']}]  {summ}{extra}")
                 if not mine:
                     continue        # other users: metadata only
                 for b in self.db.q("SELECT * FROM builds WHERE plan_id=?", p["id"]):
@@ -422,13 +726,19 @@ class Broker:
                 for t in tests:
                     a = self.db.one("SELECT * FROM attempts WHERE test_id=? ORDER BY n DESC LIMIT 1", t["id"])
                     v = self.verdict(t)
-                    mark = {"passed": "ok ", "failed": "FAIL", "error": "ERR", "timeout": "TIME", "flaky": "FLKY",
+                    mark = {"passed": "ok ", "failed": "FAIL", "known-fail": "KNWN", "skipped": "skip", "error": "ERR", "timeout": "TIME", "flaky": "FLKY",
                             "running": "run ", "queued": "... ", "blocked": "BLK ", "cancelled": "cxl "}.get(t["status"], t["status"][:4])
                     n = a["n"] if a else 0
                     s = (a["summary"] or "") if a else ""
                     hold = "  [held]" if a and a["hold_until"] > now() else ""
                     indent = "      " if t["base_of"] else "    "
                     out.append(f"{indent}{mark:<4} {t['name'][:44]:<44} #{n} {s[:60]}{'  (' + v + ')' if v else ''}{hold}"[:160])
+            out.append("")
+        t = self.tester()
+        nf = self.db.one("SELECT count(*) n FROM features WHERE state NOT IN ('done','declined')")["n"]
+        if t or nf:
+            out.append(f"tester: {t['user'] + '/' + t['name'] if t else 'none running'}; open feature requests: {nf}"
+                       + ("  (cq feature list)" if nf else ""))
             out.append("")
         holds = self.db.q("SELECT 'logs' w, t.name tname, a.hold_by, a.hold_why, a.hold_until FROM attempts a JOIN tests t "
                           "ON a.test_id=t.id WHERE a.hold_until>? UNION ALL SELECT 'build', name, hold_by, hold_why, "
@@ -487,6 +797,7 @@ class Broker:
         with self.lock:
             self.reap()
             self.auto_clean()
+            self.peer_timeouts()
             self.dispatch()
         self.refresh_intake()
 
@@ -518,7 +829,7 @@ class Broker:
         queued = self.db.q(
             "SELECT a.*, t.priority tprio, t.alone, t.kind, t.plan_id, t.spec tspec, t.name tname FROM attempts a "
             "JOIN tests t ON a.test_id=t.id JOIN plans p ON t.plan_id=p.id WHERE a.status='queued' "
-            "AND p.state!='cancelled' ORDER BY a.queued")
+            "AND p.state NOT IN ('cancelled','review','peer-review') ORDER BY a.queued")
         if not queued:
             return
         queued = [a for a in queued if self.stage_ready(a)]
@@ -539,6 +850,22 @@ class Broker:
                 self.finish_attempt(a["id"], {"status": "error", "summary": f"broker error starting it: {e!r}"[:300]})
 
     def dispatch_one(self, a, per_uid, builds_running):
+        spec = jload(a["tspec"])
+        if a["kind"] == "kvm":
+            why = self.kvm_refusal(a["uid"])
+            if why:
+                self.finish_attempt(a["id"], {"status": "error", "summary": why})
+                return
+            if any(r.get("test_kind") == "kvm" for r in self.running.values()):
+                return                       # one rig step at a time
+        if a["build_id"] is None:
+            if a["alone"] and self.running:
+                return "stop"
+            if self.start_attempt(a, None, spec, []):
+                per_uid[a["uid"]] = per_uid.get(a["uid"], 0) + 1
+                if a["alone"]:
+                    return "stop"
+            return
         b = self.db.one("SELECT * FROM builds WHERE id=?", a["build_id"])
         if b["status"] == "failed" or b["deleted"] and b["status"] == "failed":
             self.finish_attempt(a["id"], {"status": "blocked", "summary": f"build {b['name']} failed: "
@@ -554,7 +881,10 @@ class Broker:
             return
         if a["alone"] and self.running:
             return "stop"            # an alone test waits for the host to empty, and nothing jumps it
-        spec = jload(a["tspec"])
+        busy = self.foreign_users(b)
+        if busy:
+            self.db.x("UPDATE attempts SET summary=? WHERE id=?", f"waiting: {busy} uses the tree outside cq", a["id"])
+            return
         if a["kind"] == "vstart" and sum(1 for r in self.running.values() if r.get("test_kind") == "vstart") \
                 >= self.site["max_clusters"]:
             return
@@ -567,6 +897,49 @@ class Broker:
             per_uid[a["uid"]] = per_uid.get(a["uid"], 0) + 1
             if a["alone"]:
                 return "stop"
+
+    def kvm_refusal(self, uid):
+        """KVM rig steps run as root: only for users who already have sudo here (so it is no escalation), and only
+        if the site has a rig."""
+        if not self.site.get("kvm"):
+            return "this site has no KVM rig (site.yaml kvm:)"
+        if not self.root_mode:
+            return "KVM rig steps need the root broker"
+        _, _, user = self.user_ids(uid)
+        r = subprocess.run(["sudo", "-n", "-l", "-U", user], capture_output=True, text=True)
+        if r.returncode != 0 or "(ALL" not in r.stdout:
+            return f"KVM rig steps run as root, so only users with sudo on this host may submit them ({user} has none)"
+        return None
+
+    _foreign = {"t": 0, "procs": []}
+
+    def foreign_users(self, b):
+        """An external build is someone's own tree: while a process outside cq (a person's manual test, v1) works
+        in it, cq waits rather than collide (v1's foreign-process check). Returns a description, or ''."""
+        tree = self.site.trees.get(b["tree"]) or {}
+        if not tree.get("external_build"):
+            return ""
+        if now() - self._foreign["t"] > 5:
+            procs = []
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                try:
+                    cg = open(f"/proc/{pid}/cgroup").read()
+                    if "/cq.slice/" in cg or "cq-broker" in cg:
+                        continue
+                    cwd = os.readlink(f"/proc/{pid}/cwd")
+                    cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+                    procs.append((pid, cwd, cmd))
+                except OSError:
+                    continue
+            self._foreign = {"t": now(), "procs": procs}
+        root = os.path.dirname(tree["external_build"].rstrip("/"))
+        for pid, cwd, cmd in self._foreign["procs"]:
+            if (cwd.startswith(root + "/") or cwd == root) and re.search(r"ceph-(osd|mon|mgr|mds)|vstart|ctest|"
+                                                                          r"standalone|ninja|unittest_|ceph_test", cmd):
+                return f"pid {pid} ({cmd[:60]})"
+        return ""
 
     def stage_ready(self, a):
         """A sequenced test's first attempt waits for every earlier stage of its plan to finish; then its stage's
@@ -645,11 +1018,16 @@ class Broker:
                     pass
                 p = os.path.dirname(p)
 
-    def spawn(self, uid, step_path, key, kind, ports, locks, alone=False, shared=False):
+    def spawn(self, uid, step_path, key, kind, ports, locks, alone=False, shared=False, as_root=False):
         u, g, name = self.user_ids(uid)
         unit = None
         cmd = [sys.executable, EXECUTOR, step_path]
-        if self.root_mode and u != 0:
+        if self.root_mode and as_root:
+            # a root step (the KVM rig) of a user who already has sudo here: still its own unit, in the user's slice
+            unit = f"cq-{kind}-{key[1]}-{int(now())}"
+            cmd = ["systemd-run", "--quiet", "--wait", "--collect", "--pipe", f"--slice=cq-{name}.slice",
+                   f"--unit={unit}", "--property=KillMode=control-group", *cmd]
+        elif self.root_mode and u != 0:
             if shared:
                 try:
                     g = grp.getgrnam(self.site["group"]).gr_gid
@@ -755,10 +1133,13 @@ class Broker:
         if os.path.exists(d):
             shutil.rmtree(d, ignore_errors=True)
         self.mkdir_for(d, a["uid"])
-        bdir = b["path"]
-        step = {"kind": a["kind"], "test": spec, "build_dir": bdir, "src_dir": os.path.dirname(bdir.rstrip("/")),
+        bdir = b["path"] if b else None
+        step = {"kind": a["kind"], "test": spec, "build_dir": bdir,
+                "src_dir": os.path.dirname(bdir.rstrip("/")) if bdir else None,
                 "port_base": block, "timeout": int(spec.get("timeout", 3600)), "attempt_id": a["id"],
                 "cluster_ram_dir": self.site["cluster_ram_dir"], "cluster_disk_dir": self.site.cluster_disk_dir}
+        if a["kind"] == "kvm":
+            step["kvm"] = self.site["kvm"]
         if a["kind"] == "tox":
             tree = self.site.trees.get(b["tree"], {})
             step["repo"] = self.mirror_path(b) if os.path.isdir(self.mirror_path(b)) else planmod.tree_repo(self.site, b["tree"])
@@ -779,9 +1160,9 @@ class Broker:
             json.dump(step, f)
         self.chown(sp, a["uid"])
         self.db.x("UPDATE attempts SET status='running', started=?, dir=?, sha=?, ports=? WHERE id=?",
-                  now(), d, b["sha"], jdump({"base": block, "locked": locks}), a["id"])
+                  now(), d, b["sha"] if b else None, jdump({"base": block, "locked": locks}), a["id"])
         self.db.x("UPDATE tests SET status='running' WHERE id=?", a["test_id"])
-        self.spawn(a["uid"], sp, key, "test", block, locks, alone=bool(a["alone"]))
+        self.spawn(a["uid"], sp, key, "test", block, locks, alone=bool(a["alone"]), as_root=a["kind"] == "kvm")
         self.running[key]["test_kind"] = a["kind"]
         return True
 
@@ -881,6 +1262,10 @@ class Broker:
         t = self.db.one("SELECT * FROM tests WHERE id=?", a["test_id"])
         st = res.get("status", "error")
         summary = res.get("summary") or ""
+        if st == "failed" and t["expect"] != "fail":
+            known = self.known_failure(t, res)
+            if known:
+                st, summary = "known-fail", f"{summary}; known: {known}"
         if t["expect"] == "fail" and st in ("passed", "failed"):
             st, summary = ("passed", f"failed as expected: {summary}") if st == "failed" else (
                 "failed", f"expected to fail, but passed: {summary}")
@@ -895,6 +1280,23 @@ class Broker:
         if st in ("failed", "error", "timeout") and t["compare_with"] and not t["base_of"]:
             self.queue_base(t, p)
         self.check_plan_done(p["id"])
+
+    def known_failure(self, t, res):
+        """Every failed name (or the test's own name) matches a known failure of the site (per tree) or the plan."""
+        p = self.db.one("SELECT * FROM plans WHERE id=?", t["plan_id"])
+        b = self.db.one("SELECT tree FROM builds WHERE id=?", t["build_id"]) if t["build_id"] else None
+        known = [k for k in (self.site.get("known_failures") or []) if not k.get("tree") or (b and k["tree"] == b["tree"])]
+        known += jload(p["spec"]).get("known_failures") or []
+        if not known:
+            return None
+        names = (res.get("counts") or {}).get("failed_names") or [t["name"]]
+        whys = []
+        for n in names:
+            k = next((k for k in known if re.search(k["test"], n) or re.search(k["test"], t["name"])), None)
+            if not k:
+                return None
+            whys.append(k["why"])
+        return "; ".join(sorted(set(whys)))[:200]
 
     def queue_base(self, t, p):
         bt = self.db.one("SELECT * FROM tests WHERE base_of=?", t["id"])

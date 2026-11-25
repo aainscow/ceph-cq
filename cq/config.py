@@ -22,6 +22,9 @@ DEFAULTS = {
     "port_base": 20000,               # per-attempt port blocks: [port_base, port_base + port_blocks*port_block)
     "port_block": 100,
     "port_blocks": 50,
+    "kvm": None,                      # the KVM rig: {harness, setup, harness_base}; kind: kvm (root, sudo users only)
+    "known_failures": [],             # [{test: <regex>, why: <reason>, tree: <optional>}]: failed -> known-fail
+    "peer_review_hours": 2,           # a peer review that isn't answered in this long lets the plan run
     "intake_repos": [],               # shared bare repos: anyone pushes cq-in/<user>/...; cq fetches upstream
     "tools_venv": None,               # tox, pytest, cram for every user; default: <root>/tools/venv
     "noisy_cores": ["ceph-dencoder"],  # recorded, but don't fail a test (readable.sh makes hundreds by design)

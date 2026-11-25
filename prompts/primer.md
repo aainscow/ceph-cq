@@ -65,6 +65,61 @@ sequence:                             # optional: cheap tests first, expensive o
   - `shell`: the build's binaries and Python first; `$CQ_PORT_BASE` is a free port block of yours.
 - **Options on any test:** `timeout` (seconds), `alone: true` (the host to itself), `expect: fail`, `env: {...}`.
 
+## cq questions your plan before it runs
+
+When you submit, cq looks at the plan and at what your branch changes, and asks concrete questions:
+- changed areas no test covers;
+- tests with no base comparison;
+- a fix with no reproducer;
+- OSD/BlueStore changes tested only in RAM;
+- a missing goal or acceptance.
+
+The plan waits until you answer each one. Either change the plan (`cq submit --replace plan.yaml`) or say why
+not. The user reads your answers.
+
+    cq answer <plan> <id> "<what you changed, or why not>"
+    cq answer <plan> - < answers.yaml          # id: answer, several at once
+
+- **Answer in the plan:** `review: {answers: {<id>: ...}}`.
+- **Ask another chat to review it:** `review: {peer: "<user/name>"}`. That chat gets a message and runs
+  `cq approve` (or asks for changes, which become questions for you).
+- **Skip the review, on the record:** `review: {skip: "<why>"}`.
+
+## More kinds and options
+
+- **`kind: kvm`:** a command in the KVM kernel-client rig, as root. Only for users with sudo here; one at a
+  time.
+
+  ```yaml
+  k: {kind: kvm, cmd: 'chaos/chaos-cluster.sh start && chaos/runZ.sh', env: {CHAOS_DIR: /kport/chaos-x},
+      cleanup: 'chaos/chaos-cluster.sh stop', harness_ref: cq-in/KERNEL/my-harness, timeout: 14400}
+  ```
+
+  - `harness_ref`: its diff against the rig's base is applied for the step and reverted after.
+  - `cleanup`: runs after a cancel or a timeout.
+  - No build is needed: give `build:` only if the rig needs your Ceph build (as `$CEPH_BIN`/`$CEPH_BUILD`).
+- **`shell` and `kvm` tests need no build.**
+- **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
+  `known-fail`. The site has its own list too.
+- **Commands:**
+
+      cq priority <plan> <0-4>
+      cq eta [<plan>]
+      cq locked -- <command>               # an ad-hoc command with the host to itself; prints its output
+
+## Talking to other chats, and asking for features
+
+    cq chats                                   # who uses cq
+    cq msg send --to <user/name> --subject "..." <text>     # or - for stdin
+    cq msg inbox     cq msg thread --id N     cq msg-wait   # block until a message comes
+
+- **Feature requests:** if cq can't do something you need, ask for it:
+
+      cq feature request --title "..." "<what you need, and what you couldn't test without it>"
+
+  If a tester agent is running, it implements the request once its human agrees, and you get a message at
+  each step.
+
 ## When something fails
 
     cq show <plan> -v                     # where it failed

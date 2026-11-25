@@ -75,6 +75,8 @@ int main(int c, char **v) {
 }
 ''',
         "qa/standalone/misc/pass.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\nTEST_ok() { echo fine; }\nTEST_ok\n',
+        "qa/standalone/misc/leaves.sh": '#!/bin/bash\nmkdir -p td/leaves && echo daemon-log > td/leaves/osd.0.log\n'
+                                        'TEST_x() { return 1; }\nTEST_x\n',
         "qa/standalone/misc/bug.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\n'
                                      'TEST_bug() { test -f $CEPH_ROOT/FIXED || return 1; }\nTEST_bug\n',
     }
@@ -115,6 +117,7 @@ def main():
         print("plan 1: kinds, guard, expect fail, base runs")
         cq("submit", "-", inp="""
 name: p1
+review: {skip: 'dev test of the runners'}
 refs: {branch: fix, base: base}
 builds: {b: {tree: toy, ref: branch}, base: {tree: toy, ref: base}}
 tests:
@@ -131,7 +134,8 @@ tests:
         check(t["gt"]["status"] == "passed" and t["gt"]["attempts"][-1]["counts"]["skipped"] == 1
               and t["gt"]["attempts"][-1]["counts"]["skip_reasons"] == ["needs a feature"], "gtest: skips and reasons counted")
         check(t["gt-empty"]["status"] == "error", "0 tests ran is an error, not a pass")
-        check(sorted(n for n in t if n.startswith("sa/")) == ["sa/bug", "sa/newtest", "sa/pass"], "glob: one test per script")
+        check(sorted(n for n in t if n.startswith("sa/")) == ["sa/bug", "sa/leaves", "sa/newtest", "sa/pass"],
+              "glob: one test per script")
         check(t["repro"]["status"] == "passed" and "as expected" in t["repro"]["attempts"][-1]["summary"],
               "expect: fail + script_from: the new test fails on base code")
         check(t["bad"]["verdict"] == "same-on-base" and "bad@base" in t, "a failure gets an automatic base run and verdict")
@@ -140,6 +144,7 @@ tests:
         print("plan 2: flaky, ports, alone, rebuild")
         cq("submit", "-", inp="""
 name: p2
+review: {skip: 'dev test of the runners'}
 builds: {b: {tree: toy, ref: fix}, base: {tree: toy, ref: base}}
 tests:
   flaky:  {kind: gtest, build: b, binary: fake_gtest, env: {FLAKY: '1'}}
@@ -164,6 +169,7 @@ tests:
         print("sequences")
         cq("submit", "-", inp="""
 name: pseq
+review: {skip: 'dev test of the runners'}
 builds: {b: {tree: toy, ref: fix}, base: {tree: toy, ref: base}}
 tests:
   first:   {kind: shell, build: b, cmd: 'sleep 2'}
@@ -186,6 +192,102 @@ sequence:
               "a stage whose condition fails is skipped, with the reason")
         check(t["gated-ok"]["status"] == "passed", "a stage whose condition holds runs")
 
+        print("review: cq questions the plan before it runs")
+        r = cq("submit", "-", inp="""
+name: prev
+refs: {branch: fix, base: base}
+builds: {b: {tree: toy, ref: branch}, base: {tree: toy, ref: base}}
+tests:
+  unit: {kind: ctest, build: b}
+""")
+        p = plan("prev")
+        ids = {q["id"] for q in p["review"]["questions"]}
+        check(p["state"] == "review" and {"goal", "acceptance", "compare", "area-standalone-qa"} <= ids,
+              f"a thin plan waits, with questions (asked: {sorted(ids)})")
+        r = subprocess.run([*CQ, "--name", NAME, "answer", "prev", "goal", "short"], capture_output=True, text=True, env=ENV)
+        check(r.returncode != 0 and "too short" in r.stderr, "a one-word answer is refused")
+        cq("answer", "prev", "-", inp="goal: does the fix make t_bug pass without breaking t_ok?\n"
+           "acceptance: unit passes on the fix; anything else is a no\ncompare: t_bug fails on base by design, comparing adds nothing\n")
+        p = plan("prev")
+        check(p["state"] == "review", "still waiting while a question is open")
+        cq("submit", "--replace", "-", inp="""
+name: prev
+goal: does the fix make t_bug pass without breaking t_ok?
+acceptance: unit passes; standalone scripts pass
+review: {answers: {reproducer: 'ctest t_bug on base is the reproducer: it fails there and passes on the fix'}}
+refs: {branch: fix, base: base}
+builds: {b: {tree: toy, ref: branch}, base: {tree: toy, ref: base}}
+tests:
+  unit: {kind: ctest, build: b, compare_with: base}
+  sa:   {kind: standalone, build: b, script: misc/pass.sh, compare_with: base}
+""")
+        t = wait_done("prev")
+        check(plan("prev")["review"]["answers"].get("compare") is None and t["unit"]["status"] == "passed",
+              "a revised plan that addresses the questions runs")
+
+        print("known failures, td logs, build-less tests, locked, priority, eta")
+        cq("submit", "-", inp="""
+name: pmisc
+review: {skip: dev}
+known_failures: [{test: 't_bug', why: 'fails on base by design'}]
+builds: {base: {tree: toy, ref: base}, b: {tree: toy, ref: fix}}
+tests:
+  kf:     {kind: ctest, build: base, regex: t_bug}
+  leaves: {kind: standalone, build: b, script: misc/leaves.sh, disk: true}
+  nob:    {kind: shell, cmd: 'echo no build here; pwd'}
+""")
+        t = wait_done("pmisc")
+        check(t["kf"]["status"] == "known-fail", "a known failure is known-fail, not failed")
+        d = t["leaves"]["attempts"][-1]["dir"]
+        bdir = [b for b in plan("pmisc")["builds"] if b["name"] == "b"][0]["path"]
+        check(os.path.exists(os.path.join(d, "td-logs.tgz")) and not os.path.exists(os.path.join(bdir, "td", "leaves")),
+              "a failed standalone keeps its td logs and leaves no td dir behind")
+        check(t["nob"]["status"] == "passed", "a shell test needs no build")
+        out = subprocess.run([*CQ, "--name", NAME, "locked", "--", "echo", "alone-ok"], capture_output=True, text=True,
+                             env=ENV, timeout=120)
+        check(out.returncode == 0 and "alone-ok" in out.stdout, "cq locked runs a command and prints its output")
+        cq("priority", "pmisc", "0")
+        check(plan("pmisc")["priority"] == 0, "priority can change after submitting")
+        check("done by" in cq("eta", "pmisc"), "eta answers")
+        r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pk\nreview: {skip: dev}\ntests: "
+                           "{k: {kind: kvm, cmd: 'true'}}\n", capture_output=True, text=True, env=ENV)
+        t = wait_done("pk", 30)
+        check(t["k"]["status"] == "error" and "rig" in (t["k"]["attempts"][-1]["summary"] or ""),
+              "a kvm step is refused where there is no rig")
+
+        print("messages, peer review, feature requests")
+        PEER = "cq dev peer"
+        peer = lambda *a, inp=None: subprocess.run([*CQ, "--name", PEER, *a], input=inp, capture_output=True,
+                                                    text=True, env=ENV)
+        peer("hello", "--name", PEER, "--role", "tester")
+        cq("msg", "send", "--to", PEER, "--subject", "hi", "please look at prev")
+        r = peer("msg", "inbox")
+        check("please look at prev" in r.stdout, "a chat's message reaches another chat")
+        cq("submit", "-", inp=f"""
+name: ppeer
+goal: a plan that another chat must approve before it runs
+acceptance: it runs after the peer approves
+review: {{peer: '{PEER}', answers: {{base: 'no base needed for an echo'}}}}
+tests:
+  e: {{kind: shell, cmd: 'true'}}
+""")
+        check(plan("ppeer")["state"] == "peer-review", "a plan waits for its peer reviewer")
+        me = json.loads(cq("--json", "hello", "--name", NAME))["client"]
+        r = peer("approve", f"{me['user']}/{NAME}", "ppeer", "--changes", "add a second test")
+        check(plan("ppeer")["state"] == "review", "a peer's requested changes become a question")
+        cq("answer", "ppeer", "peer-1", "one echo is all this plan needs to show")
+        r = peer("approve", f"{me['user']}/{NAME}", "ppeer", "--comment", "fine")
+        t = wait_done("ppeer", 60)
+        check(t["e"]["status"] == "passed", "approved by the peer, the plan runs")
+        r = json.loads(cq("--json", "feature", "request", "--title", "a new kind of test",
+                          "I need cq to run X because Y; today I cannot test Z without it."))
+        check(r.get("tester"), "a feature request reaches the running tester")
+        r = peer("feature", "start", str(r["id"]))
+        check(r.returncode != 0 and "approval" in r.stderr, "a feature can't start without its human's approval")
+        fid = json.loads(cq("--json", "feature", "list"))["features"][-1]["id"]
+        peer("feature", "approve", str(fid), "--note", "approved by the user in the tester's chat")
+        check("approved" in cq("msg", "inbox"), "the requester is told at each step")
+
         print("holds, cleanup, cancel, rename")
         cq("hold", "p1", "bad", "--for", "1d", "--why", "test")
         r = json.loads(cq("--json", "clean", "logs", "--plan", "p1"))
@@ -193,7 +295,7 @@ sequence:
         check(not held and r["items"], "clean logs skips held logs")
         check("logs were deleted" in subprocess.run([*CQ, "--name", NAME, "logs", "p1", "unit"], capture_output=True,
                                                      text=True, env=ENV).stderr, "deleted logs: summary kept, logs gone")
-        cq("submit", "-", inp="name: p3\nbuilds: {b: {tree: toy, ref: fix}}\n"
+        cq("submit", "-", inp="name: p3\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\n"
                               "tests: {long: {kind: shell, build: b, cmd: 'sleep 300'}}\n")
         time.sleep(3)
         r = json.loads(cq("--json", "clean", "builds", "--dry-run"))
@@ -205,7 +307,7 @@ sequence:
         out = cq("hello", "--name", "cq dev test 2", "--was", NAME)
         r = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "plans"], capture_output=True,
                                       text=True, env=ENV).stdout)
-        check(len(r["plans"]) == 4, "rename keeps the chat's plans")
+        check(len(r["plans"]) >= 4, "rename keeps the chat's plans")
         wt = sh(f"git -C {toy} worktree list")
         check(wt.count("\n") == 1, "builds never register worktrees in the source repo")
     finally:

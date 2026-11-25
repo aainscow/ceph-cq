@@ -11,13 +11,15 @@ KINDS = {
     "shell": {"required": ["cmd"], "optional": ["cwd", "env"]},
     "ctest": {"required": [], "optional": ["regex", "exclude", "jobs", "env"]},
     "gtest": {"required": ["binary"], "optional": ["filter", "args", "repeat", "env"]},
-    "standalone": {"required": ["script"], "optional": ["function", "functions", "script_from", "env"]},
+    "standalone": {"required": ["script"], "optional": ["function", "functions", "script_from", "env", "disk"]},
     "tox": {"required": [], "optional": ["dir", "envs", "posargs", "paths", "env"]},
+    "kvm": {"required": ["cmd"], "optional": ["env", "cleanup", "harness_ref", "harness_base"]},
     "vstart": {"required": ["workloads"], "optional": ["mons", "osds", "mgrs", "mdss", "disk", "pools", "commands",
                                                        "options", "retries", "env", "keep_on_fail"]},
 }
 WORKLOADS = {"gtest": ["binary"], "io_sequence": [], "shell": ["cmd"]}
-COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority"]
+COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority", "why"]
+NO_BUILD_OK = ("shell", "kvm")
 
 
 class PlanError(Exception):
@@ -66,9 +68,13 @@ def expand_scripts(site, tree, sha, pattern):
 def validate(spec):
     if not isinstance(spec, dict):
         raise PlanError("a plan is a mapping with name, builds and tests")
-    for k in ("name", "builds", "tests"):
+    for k in ("name", "tests"):
         if k not in spec:
             raise PlanError(f"plan is missing {k!r}")
+    spec.setdefault("builds", {})
+    for k in spec:
+        if k not in ("name", "goal", "refs", "builds", "tests", "sequence", "known_failures", "review", "acceptance"):
+            raise PlanError(f"unknown plan key {k!r}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", str(spec["name"])):
         raise PlanError("plan name: letters, digits, . _ - (up to 64)")
     refs = spec.get("refs") or {}
@@ -86,7 +92,9 @@ def validate(spec):
         kind = t.get("kind")
         if kind not in KINDS:
             raise PlanError(f"test {tname!r}: kind must be one of {', '.join(KINDS)} (phase 1)")
-        if t.get("build") not in spec["builds"]:
+        if t.get("build") is None and kind in NO_BUILD_OK:
+            pass
+        elif t.get("build") not in spec["builds"]:
             raise PlanError(f"test {tname!r}: build {t.get('build')!r} is not in builds")
         for r in KINDS[kind]["required"]:
             if r not in t:
@@ -110,6 +118,9 @@ def validate(spec):
         sf = t.get("script_from")
         if sf and sf not in spec["builds"]:
             raise PlanError(f"test {tname!r}: script_from {sf!r} is not a build")
+    for i, k in enumerate(spec.get("known_failures") or []):
+        if not isinstance(k, dict) or "test" not in k or not k.get("why"):
+            raise PlanError(f"known_failures[{i}]: {{test: <regex>, why: <reason>}}")
     seq = spec.get("sequence")
     if seq is not None:
         if not isinstance(seq, list):
@@ -164,6 +175,12 @@ def load_into_db(db, site, client, spec, priority=2):
                 pid, client["uid"], bname, tree, b.get("ref_name") or b.get("ref"), sha,
                 b.get("flavour", "default"), 1 if b.get("shared") else 0)
         for tname, t in spec["tests"].items():
+            if t.get("build") is None:
+                stg, cond = stages(spec).get(tname, (0, None))
+                tid = add_test(db, pid, tname, t, builds, priority, now)
+                if stg:
+                    db.x("UPDATE tests SET stage=?, cond=? WHERE id=?", stg, jdump(cond) if cond else None, tid)
+                continue
             tree, sha = resolved[t["build"]]
             names = [(tname, t)]
             if t["kind"] == "standalone":
@@ -190,10 +207,11 @@ def load_into_db(db, site, client, spec, priority=2):
 def add_test(db, pid, name, t, builds, priority, now):
     if t.get("script_from"):
         t = dict(t, script_from_build=builds[t["script_from"]])
+    bid = builds.get(t.get("build")) if t.get("build") else None
     tid = db.x("INSERT INTO tests(plan_id, name, kind, spec, build_id, expect, compare_with, status, priority, "
                "created, alone) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-               pid, name, t["kind"], jdump(t), builds[t["build"]], t.get("expect", "pass"),
+               pid, name, t["kind"], jdump(t), bid, t.get("expect", "pass"),
                t.get("compare_with"), "queued", t.get("priority", priority), now, 1 if t.get("alone") else 0)
     db.x("INSERT INTO attempts(test_id, n, uid, build_id, status, queued) "
-         "SELECT ?, 1, uid, ?, 'queued', ? FROM plans WHERE id=?", tid, builds[t["build"]], now, pid)
+         "SELECT ?, 1, uid, ?, 'queued', ? FROM plans WHERE id=?", tid, bid, now, pid)
     return tid

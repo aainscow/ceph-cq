@@ -1,0 +1,79 @@
+# Which tests cover which part of Ceph: used by cq's plan review to ask about changed code no test covers.
+# paths: path prefixes (or regexes, when they start with ^). covered_by: regexes, any of which matching a test's
+# spec (as JSON) counts as covering the area. suggest: what to add. Improve this file through the ceph-cq repo.
+- name: bluestore
+  paths: [src/os/bluestore/, src/os/ObjectStore, src/os/Transaction]
+  covered_by: [ceph_test_objectstore, unittest_bluefs, unittest_bluestore, bluestore-kill-fsck, ceph-bluestore-tool, '"disk": true']
+  suggest: "ceph_test_objectstore with a filter for what changed (*BlueStore*, *BlueFS*, *Deferred*); a vstart cluster with disk: true and kill -9 / fsck / restart rounds"
+- name: ec
+  paths: [src/osd/EC, src/osd/ECBackend, src/osd/ECCommon, src/osd/ECTransaction, src/osd/ECUtil, src/erasure-code/]
+  covered_by: [unittest_ecbackend, unittest_ec_, io_sequence, erasure, '"type": "erasure"', ecp]
+  suggest: "unittest_ecbackend; a vstart cluster with an erasure pool (FastEC and legacy), io_sequence, librados API gtests on it; standalone erasure-code/*.sh"
+- name: osd
+  paths: [src/osd/]
+  covered_by: [unittest_osd, unittest_peeringstate, '"script": "osd/', ceph_test_rados, kind": "vstart"]
+  suggest: "unittest_peeringstate / unittest_osd*; standalone osd/*.sh; a vstart cluster with librados API gtests and OSD restarts"
+- name: peering
+  paths: [src/osd/PeeringState, src/osd/PG.cc, src/osd/PG.h, src/osd/PrimaryLogPG]
+  covered_by: [unittest_peeringstate, osd-backfill, repeer, kill]
+  suggest: "unittest_peeringstate; standalone osd-backfill/*.sh; a cluster with kill -9 / restart rounds during I/O (count every abort)"
+- name: mon
+  paths: [src/mon/]
+  covered_by: [unittest_mon, '"script": "mon/', '"mons": 3', mon fail]
+  suggest: "standalone mon/*.sh (all of them: mon changes are broad); a 3-mon cluster with a leader failover"
+- name: osdmap
+  paths: [src/osd/OSDMap, src/crush/]
+  covered_by: [unittest_osdmap, unittest_crush, osdmaptool, balancer]
+  suggest: "unittest_osdmap, unittest_crush; osdmaptool cram tests; balancer rounds on a cluster with mixed weights"
+- name: msg
+  paths: [src/msg/]
+  covered_by: [unittest_msgr, ceph_test_msgr, mon-bind, restart]
+  suggest: "unittest_msgr / ceph_test_msgr; mon/mon-bind.sh; a cluster with daemon restarts"
+- name: auth
+  paths: [src/auth/, src/mon/AuthMonitor]
+  covered_by: [unittest_auth, test_auth, mkfs.sh, misc.sh, cephx]
+  suggest: "test_auth / unittest_auth; standalone mon/mkfs.sh and mon/misc.sh; a cluster where clients authenticate"
+- name: mgr-cpp
+  paths: [src/mgr/]
+  covered_by: [unittest_mgr, mgr-check, '"kind": "vstart"']
+  suggest: "unittest_mgr_*; a cluster where every default module loads without a Traceback"
+- name: mgr-python
+  paths: [src/pybind/mgr/]
+  covered_by: ['"kind": "tox"', pytest]
+  suggest: "tox in src/pybind/mgr (py3, flake8, mypy) with compare_with: base, and cq diff on the failure sets"
+- name: cephadm
+  paths: [src/cephadm/, src/pybind/mgr/cephadm/, src/python-common/]
+  covered_by: ['src/cephadm', 'src/python-common', 'src/pybind/mgr"', '"kind": "tox"']
+  suggest: "tox in src/cephadm, src/python-common and src/pybind/mgr; real deployments need teuthology (say so)"
+- name: dashboard
+  paths: [src/pybind/mgr/dashboard/, monitoring/]
+  covered_by: [dashboard, ceph-mixin]
+  suggest: "tox in src/pybind/mgr/dashboard (py3) and monitoring/ceph-mixin"
+- name: rbd
+  paths: [src/librbd/, src/tools/rbd, src/pybind/rbd/, src/cls/rbd/]
+  covered_by: [librbd, test_rbd, rbd]
+  suggest: "unittest_librbd; ceph_test_librbd and pybind test_rbd.py (env RBD_FEATURES=61) on a cluster"
+- name: pwl
+  paths: [src/librbd/cache/pwl/]
+  covered_by: [pwl, WriteLog]
+  suggest: "the pwl tests need a pwl-enabled build (WITH_RBD_RWL, WITH_RBD_SSD_CACHE): say so if you can't build one"
+- name: cephfs
+  paths: [src/mds/, src/client/, src/libcephfs, src/pybind/cephfs/]
+  covered_by: [unittest_mds, unittest_client, libcephfs, '"mdss":', 'tasks.cephfs']
+  suggest: "unittest_mds_* / unittest_client; ceph_test_libcephfs on a cluster with MDSs; ceph-fuse workload with MDS failover"
+- name: krbd-kcephfs
+  paths: [qa/workunits/rbd/krbd, src/krbd, udev/, src/ceph-rbdnamer]
+  covered_by: ['"kind": "kvm"']
+  suggest: "the KVM rig (kind: kvm); otherwise say these are untested here"
+- name: encoding
+  paths: [src/include/denc, src/include/encoding, src/messages/, src/osd/osd_types, src/common/LogEntry]
+  covered_by: [readable.sh, ceph-dencoder, encoding]
+  suggest: "ctest readable.sh (encodings against the corpus); ceph-dencoder round trips of the changed types"
+- name: standalone-qa
+  paths: [qa/standalone/]
+  covered_by: ['"kind": "standalone"']
+  suggest: "run the changed scripts themselves, and show they fail without the code fix (expect: fail on base)"
+- name: nvmeof
+  paths: [src/nvmeof/, src/mon/NVMeofGw]
+  covered_by: [nvmeof, nvme-gw]
+  suggest: "test_nvmeof_mon_encoding; ceph nvme-gw commands on a cluster; gateways with beacons need teuthology"

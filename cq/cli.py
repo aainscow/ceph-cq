@@ -66,7 +66,7 @@ def read_spec(path):
 
 # ---------------------------------------------------------------- commands
 def cmd_hello(site, a):
-    r = call(site, "hello", name=a.name, was=a.was)
+    r = call(site, "hello", name=a.name, was=a.was, role=a.role)
     if a.json:
         return out(a, r)
     c = r["client"]
@@ -104,10 +104,35 @@ def cmd_hello(site, a):
 
 def cmd_submit(site, a):
     spec = read_spec(a.file)
-    r = call(site, "submit", name=name_of(a), spec=spec, priority=a.priority)
+    r = call(site, "submit", name=name_of(a), spec=spec, priority=a.priority, replace=a.replace)
     p = r["plan"]
-    out(a, r, f"plan {p['name']}: {len(p['builds'])} builds, {len(p['tests'])} tests queued\n"
-              + "\n".join(f"  {t['name']} ({t['kind']} on {t['build']})" for t in p["tests"]))
+    text = (f"plan {p['name']}: {len(p['builds'])} builds, {len(p['tests'])} tests\n"
+            + "\n".join(f"  {t['name']} ({t['kind']}{' on ' + t['build'] if t['build'] else ''})" for t in p["tests"]))
+    text += "\n\n" + review_text(p["name"], r["review"])
+    out(a, r, text)
+
+
+def review_text(plan, rv):
+    qs = rv.get("questions", [])
+    ans = rv.get("answers", {})
+    if rv.get("skipped"):
+        return f"review skipped: {rv['skipped']}"
+    open_q = [q for q in qs if not ans.get(q["id"])]
+    lines = []
+    if open_q:
+        lines.append(f"Before it runs, answer cq's {len(open_q)} question(s) about this plan. For each one, change the plan "
+                     f"(cq submit --replace) or say why not:\n  cq answer {plan} <id> \"<answer>\"   (or: cq answer {plan} - "
+                     "with a YAML map id: answer)\n")
+    for q in qs:
+        lines.append(f"[{q['id']}] {q['text']}")
+        if ans.get(q["id"]):
+            lines.append(f"    -> {ans[q['id']]}")
+    if rv.get("peer"):
+        lines.append(f"peer review by {rv['peer']}: {rv.get('peer_state') or 'after your answers'}"
+                     + (f" ({rv['peer_note']})" if rv.get("peer_note") else ""))
+    if not qs and not rv.get("peer"):
+        lines.append("review: no questions; running.")
+    return "\n".join(lines)
 
 
 def cmd_plans(site, a):
@@ -121,13 +146,15 @@ def cmd_show(site, a):
     if a.json:
         return out(a, r)
     p = r["plan"]
-    lines = [f"plan {p['name']} [{p['state']}]" + (f": {p['goal']}" if p["goal"] else "")]
+    lines = [f"plan {p['name']} [{p['state']}] p{p.get('priority', 2)}" + (f": {p['goal']}" if p["goal"] else "")]
+    if p.get("review") and (p["review"].get("questions") or p["review"].get("skipped") or p["review"].get("peer")):
+        lines += ["  " + l for l in review_text(p["name"], p["review"]).splitlines()]
     for b in p["builds"]:
         lines.append(f"  build {b['name']:<12} {b['status']:<9} {b['tree']} {b['sha'][:11]} {b['summary'] or ''}"[:160])
     for t in p["tests"]:
         last = t["attempts"][-1] if t["attempts"] else {}
         hist = "".join({"passed": "+", "failed": "x", "error": "E", "timeout": "T", "running": ">", "queued": ".",
-                        "cancelled": "c", "blocked": "B", "skipped": "s"}.get(x["status"], "?") for x in t["attempts"])
+                        "cancelled": "c", "blocked": "B", "skipped": "s", "known-fail": "k"}.get(x["status"], "?") for x in t["attempts"])
         v = f"  ({t['verdict']})" if t["verdict"] else ""
         exp = " [expect fail]" if t["expect"] == "fail" else ""
         ind = "      " if t["base_of"] else "  "
@@ -380,6 +407,127 @@ def cmd_guide(site, a):
     print(open(os.path.join(PROMPTS, f"guide-{a.topic}.md")).read())
 
 
+def cmd_answer(site, a):
+    if a.id == "-":
+        answers = yaml.safe_load(sys.stdin.read()) or {}
+    elif a.text:
+        answers = {a.id: " ".join(a.text)}
+    else:
+        die("cq answer <plan> <id> \"<answer>\", or cq answer <plan> - < answers.yaml")
+    r = call(site, "answer", name=name_of(a), plan=a.plan, answers=answers)
+    out(a, r, f"plan {a.plan}: {r['state']}\n" + review_text(a.plan, r["review"]))
+
+
+def cmd_approve(site, a):
+    r = call(site, "approve", name=name_of(a), owner=a.owner, plan=a.plan, changes=a.changes, comment=a.comment)
+    out(a, r, f"{a.owner}'s plan {a.plan}: {r['state']}")
+
+
+def cmd_priority(site, a):
+    r = call(site, "priority", name=name_of(a), plan=a.plan, priority=a.priority)
+    out(a, r, f"plan {a.plan}: priority {r['priority']}")
+
+
+def cmd_eta(site, a):
+    r = call(site, "eta", name=name_of(a), plan=a.plan)
+    f = lambda t: time.strftime("%H:%M", time.gmtime(t))
+    lines = [f"  {e['test']:<40} start ~{f(e['start'])}  done ~{f(e['end'])} UTC" for e in r["eta"]]
+    out(a, r, (f"plan {a.plan}: done by ~{f(r['done'])} UTC (a rough estimate, from past durations)\n" if a.plan else "")
+        + ("\n".join(lines) or "  nothing queued"))
+
+
+def cmd_msg(site, a):
+    if a.action == "send":
+        body = sys.stdin.read() if a.body in (None, [], ["-"]) else " ".join(a.body)
+        r = call(site, "msg_send", name=name_of(a), to=a.to, subject=a.subject, body=body, re=a.re)
+        return out(a, r, f"sent (message {r['id']})")
+    if a.action == "thread":
+        r = call(site, "msg_thread", name=name_of(a), id=a.id)
+    else:
+        r = call(site, "msg_inbox", name=name_of(a), all=a.all, peek=a.peek)
+    if a.json:
+        return out(a, r)
+    if not r["messages"]:
+        print("(no messages)")
+    for m in r["messages"]:
+        print(f"== #{m['id']} {time.strftime('%m-%d %H:%M', time.gmtime(m['ts']))} {m['frm']} -> {m['to']}: "
+              f"{m['subject']}\n{m['body']}\n   (reply: cq msg send --re {m['id']} --to '{m['frm']}' -)\n")
+
+
+def cmd_msg_wait(site, a):
+    end = time.time() + a.timeout
+    while time.time() < end:
+        r = call(site, "msg_inbox", name=name_of(a), peek=True)
+        if r["messages"]:
+            return cmd_msg(site, argparse.Namespace(**{**vars(a), "action": "inbox", "all": False, "peek": False}))
+        time.sleep(10)
+    die("no message", code=3)
+
+
+def cmd_chats(site, a):
+    r = call(site, "chats", name=name_of(a))
+    out(a, r, "\n".join(f"{c['user']}/{c['name']}{'  [tester]' if c.get('role') == 'tester' else ''}  (last seen "
+                        f"{time.strftime('%m-%d %H:%M', time.gmtime(c['last_seen']))})" for c in r["chats"]))
+
+
+def cmd_feature(site, a):
+    if a.action == "request":
+        body = sys.stdin.read() if a.body in (None, [], ["-"]) else " ".join(a.body)
+        r = call(site, "feature_request", name=name_of(a), title=a.title, body=body)
+        return out(a, r, f"feature request #{r['id']} filed. " + (
+            f"The tester ({r['tester']}) is running: it will ask its human for permission, and you'll get a message at "
+            "each step." if r.get("tester") else "No tester agent is running now; it stays queued until one attaches."))
+    if a.action in ("approve", "start", "done", "decline", "note"):
+        r = call(site, "feature_update", name=name_of(a), id=a.id, action=a.action, note=a.note)
+        return out(a, r, f"feature #{a.id}: {r['state']}")
+    r = call(site, "feature_list", name=name_of(a), all=a.all)
+    if a.json:
+        return out(a, r)
+    for f in r["features"]:
+        print(f"#{f['id']} [{f['state']}] {f['title']}  (from {f['frm']}, {time.strftime('%m-%d %H:%M', time.gmtime(f['ts']))})")
+        if a.verbose:
+            print("    " + f["body"].replace("\n", "\n    "))
+            for n in f["notes"]:
+                print(f"    - {n}")
+    if not r["features"]:
+        print("(no feature requests)")
+
+
+def cmd_locked(site, a):
+    """An ad-hoc command with the host to itself: a one-test plan, alone, waited for, its output printed."""
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+    if not cmd:
+        die("cq locked -- <command>")
+    name = f"locked-{time.strftime('%m%d-%H%M%S', time.gmtime())}"
+    t = {"kind": "shell", "cmd": " ".join(shq(c) for c in cmd), "alone": True, "timeout": a.timeout}
+    spec = {"name": name, "goal": f"ad-hoc command with the host to itself: {' '.join(cmd)[:80]}",
+            "review": {"skip": "ad-hoc command (cq locked)"}, "tests": {"cmd": t}}
+    if a.build:
+        pl, _, b = a.build.partition(":")
+        bd = next((x for x in call(site, "plan", name=name_of(a), plan=pl)["plan"]["builds"] if x["name"] == b), None)
+        if not bd:
+            die(f"no build {b!r} in plan {pl!r}")
+        spec["builds"] = {"b": {"tree": bd["tree"], "ref": bd["sha"]}}
+        t["build"] = "b"
+    call(site, "submit", name=name_of(a), spec=spec)
+    print(f"queued as plan {name}; waiting for the host to empty...", file=sys.stderr)
+    while True:
+        p = call(site, "plan", name=name_of(a), plan=name)["plan"]
+        if p["state"] in ("done", "cancelled"):
+            break
+        time.sleep(3)
+    at = p["tests"][0]["attempts"][-1]
+    try:
+        sys.stdout.write(open(os.path.join(at["dir"], "step.log"), errors="replace").read())
+    except (OSError, TypeError):
+        pass
+    sys.exit(0 if at["status"] == "passed" else 1)
+
+
+def shq(x):
+    return x if re.fullmatch(r"[\w@%+=:,./-]+", x) else "'" + x.replace("'", "'\\''") + "'"
+
+
 def cmd_setup(site, a):
     from .setup import setup
     setup(a)
@@ -408,9 +556,50 @@ def main(argv=None):
 
     x = p("hello", cmd_hello, "register your chat's name; prints the guide and your state")
     x.add_argument("--was", help="your previous name, after a rename")
+    x.add_argument("--role", choices=["client", "tester"], default=None,
+                   help="tester: this chat implements cq feature requests (with its human's permission)")
     x = p("submit", cmd_submit, "submit a test plan (YAML or JSON; - for stdin)")
     x.add_argument("file")
     x.add_argument("--priority", type=int, default=2)
+    x.add_argument("--replace", action="store_true", help="replace your plan of the same name (before it has run)")
+    x = p("answer", cmd_answer, "answer cq's questions about your plan (it runs once all are answered)")
+    x.add_argument("plan")
+    x.add_argument("id", help="a question id, or - for a YAML map id: answer on stdin")
+    x.add_argument("text", nargs="*")
+    x = p("approve", cmd_approve, "as a peer reviewer: approve another chat's plan, or ask for changes")
+    x.add_argument("owner", help="user/name of the plan's chat")
+    x.add_argument("plan")
+    x.add_argument("--changes", help="what is missing (the plan's owner must answer it)")
+    x.add_argument("--comment")
+    x = p("priority", cmd_priority, "change a plan's priority (0 urgent .. 4 background)")
+    x.add_argument("plan")
+    x.add_argument("priority", type=int)
+    x = p("eta", cmd_eta, "when your plan (or the queue) should start and finish")
+    x.add_argument("plan", nargs="?")
+    x = p("msg", cmd_msg, "messages between chats: send, inbox, thread")
+    x.add_argument("action", choices=["send", "inbox", "thread"])
+    x.add_argument("--to", help="user/name or name")
+    x.add_argument("--subject")
+    x.add_argument("--re", type=int, help="reply to message N (same thread)")
+    x.add_argument("--id", type=int, help="thread: any message of it")
+    x.add_argument("--all", action="store_true", help="inbox: read ones too")
+    x.add_argument("--peek", action="store_true", help="inbox: don't mark as read")
+    x.add_argument("body", nargs="*", help="the text, or - for stdin")
+    x = p("msg-wait", cmd_msg_wait, "block until a message arrives (exit 3 on timeout)")
+    x.add_argument("--timeout", type=int, default=3600)
+    p("chats", cmd_chats, "the chats that use cq (to message them)")
+    x = p("feature", cmd_feature, "ask for a cq feature; the tester implements it with its human's permission")
+    x.add_argument("action", choices=["request", "list", "approve", "start", "done", "decline", "note"])
+    x.add_argument("id", nargs="?", type=int)
+    x.add_argument("--title")
+    x.add_argument("--note")
+    x.add_argument("--all", action="store_true")
+    x.add_argument("-v", "--verbose", action="store_true")
+    x.add_argument("body", nargs="*")
+    x = p("locked", cmd_locked, "run a command with the host to itself, wait, print its output")
+    x.add_argument("--build", help="plan:build whose build dir to run in (default: no build)")
+    x.add_argument("--timeout", type=int, default=3600)
+    x.add_argument("cmd", nargs=argparse.REMAINDER)
     p("plans", cmd_plans, "your plans")
     x = p("show", cmd_show, "a plan: builds, tests, statuses, history")
     x.add_argument("plan")
@@ -505,7 +694,13 @@ def main(argv=None):
     x.add_argument("--root")
     x.add_argument("--install-service", action="store_true", help="install and start the root cq-broker unit")
     x.add_argument("--check", action="store_true")
-    a = ap.parse_args(argv)
+    # a positional body after options (msg send --to x "text") is left over by argparse: it is the body
+    a, extra = ap.parse_known_args(argv)
+    if extra:
+        if getattr(a, "fn", None) in (cmd_msg, cmd_feature) and not any(e.startswith("-") and e != "-" for e in extra):
+            a.body = list(a.body or []) + extra
+        else:
+            ap.error(f"unrecognized arguments: {' '.join(extra)}")
     for k in ("name", "json"):
         if not hasattr(a, k):
             setattr(a, k, None if k == "name" else False)

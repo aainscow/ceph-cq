@@ -206,8 +206,12 @@ def excerpt_build(text):
 # ---------------------------------------------------------------- tests
 def do_shell(st):
     s, t = st.s, st.s["test"]
-    cwd = {"build": s["build_dir"], "src": s["src_dir"], "run": st.dir}[t.get("cwd", "build")]
-    env = ceph_env(s["build_dir"], dict(t.get("env") or {}, CQ_RUN_DIR=st.dir, CQ_PORT_BASE=str(s["port_base"])))
+    extra = dict(t.get("env") or {}, CQ_RUN_DIR=st.dir, CQ_PORT_BASE=str(s["port_base"]))
+    if s.get("build_dir"):
+        cwd = {"build": s["build_dir"], "src": s["src_dir"], "run": st.dir}[t.get("cwd", "build")]
+        env = ceph_env(s["build_dir"], extra)
+    else:                                   # a test without a build (an ad-hoc command, cq locked)
+        cwd, env = st.dir, extra
     rc, to = st.run(t["cmd"], cwd=cwd, env=env, shell=True)
     status = "timeout" if to else ("passed" if rc == 0 else "failed")
     return {"status": status, "rc": rc, "summary": f"rc={rc}", "failure": None if rc == 0 else st.tail()}
@@ -291,8 +295,31 @@ def do_standalone(st):
         # a script from another build (e.g. base code + the branch's test): it must still source this build's
         # ceph-helpers.sh, which it does through $CEPH_ROOT.
         st.say(f"script from {script_src}, run against {bdir}")
+    td = prepare_td(st, bdir, ram=not t.get("disk"))
+    before = set(os.listdir(td)) if os.path.isdir(td) else set()
+    t0 = time.time()
     rc, to = st.run(["bash", "-x", path, *funcs], cwd=bdir,
                     env=ceph_env(bdir, dict(t.get("env") or {}, CQ_PORT_BASE=str(s["port_base"]))))
+    # the script's cluster dirs (td/<name>): keep their daemon logs when it failed, then remove them (a failed
+    # script leaves them behind, and a re-run of the same script would trip over them)
+    made = []
+    if os.path.isdir(td):
+        for e in os.listdir(td):
+            p = os.path.join(td, e)
+            if e not in before or (os.path.isdir(p) and os.path.getmtime(p) >= t0 - 5):
+                made.append(p)
+    if rc != 0 and made:
+        import tarfile
+        with tarfile.open(os.path.join(st.dir, "td-logs.tgz"), "w:gz") as tf:
+            for p in made:
+                for dp, _, fs in os.walk(p):
+                    for f in fs:
+                        if f.endswith(".log") or f in ("ceph.conf",):
+                            fp = os.path.join(dp, f)
+                            tf.add(fp, arcname=os.path.relpath(fp, td))
+        st.say(f"kept the daemon logs of {len(made)} test dir(s) in td-logs.tgz")
+    for p in made:
+        shutil.rmtree(p, ignore_errors=True)
     text = st.text()
     fail_at = re.findall(r"^\S+\.sh:\d+: (TEST_\w+):\s+return 1", text, re.M)
     crash = sum(1 for l in text.splitlines() if re.search(r"Caught signal|FAILED ceph_assert", l)
@@ -305,6 +332,89 @@ def do_standalone(st):
     summ = f"rc={rc}" + (f", failed in {fail_at[0]}" if fail_at else "") + (f", {crash} crash/assert lines" if crash else "")
     return {"status": status, "rc": rc, "summary": summ, "counts": {"crash_lines": crash, "failed_names": fail_at[:5]},
             "failure": fail}
+
+
+def prepare_td(st, bdir, ram=True):
+    """Standalone scripts keep their clusters in <build>/td. Point it at RAM (fast) unless the test asked for
+    disk, the way v1 did; a td that already holds something stays as it is."""
+    td = os.path.join(bdir, "td")
+    if not ram or os.path.islink(td):
+        return td
+    if os.path.isdir(td):
+        if os.listdir(td):
+            return td
+        try:
+            os.rmdir(td)
+        except OSError:
+            return td
+    target = os.path.join(st.s["cluster_ram_dir"], str(os.getuid()), "td",
+                          re.sub(r"[^\w]+", "_", os.path.realpath(bdir)).strip("_")[-120:])
+    os.makedirs(target, exist_ok=True)
+    try:
+        os.symlink(target, td)
+    except OSError:
+        pass
+    return td
+
+
+def do_kvm(st):
+    """A command in the KVM rig (site.yaml kvm:), as root. Only users who already have sudo here may submit one,
+    so it is no escalation. rig setup first (idempotent); a harness_ref's diff is applied to the harness for the
+    step and reversed after; the cleanup command runs after a cancel or a timeout (rig daemons leave the step's
+    process group)."""
+    import signal as _sig
+    s, t = st.s, st.s["test"]
+    rig = s["kvm"]
+    hdir = rig["harness"]
+    if rig.get("setup"):
+        rc, _ = st.run(["bash", "-c", rig["setup"]], cwd=hdir, timeout=1800)
+        if rc:
+            return {"status": "error", "summary": "rig setup failed: the rig is not ready", "failure": st.tail()}
+    env = {k: str(v) for k, v in (t.get("env") or {}).items()}
+    if s.get("build_dir"):
+        env.setdefault("CEPH_BUILD", s["build_dir"])
+    patch = None
+    if t.get("harness_ref"):
+        base = t.get("harness_base") or rig.get("harness_base", "HEAD")
+        d = subprocess.run(["git", "-c", "safe.directory=*", "-C", hdir, "diff", "--binary", base, t["harness_ref"]],
+                           capture_output=True, text=True)
+        if d.returncode:
+            return {"status": "error", "summary": f"harness diff {base}..{t['harness_ref']}: {d.stderr.strip()[:200]}"}
+        if d.stdout.strip():
+            patch = os.path.join(st.dir, "harness.patch")
+            with open(patch, "w") as f:
+                f.write(d.stdout)
+            a = subprocess.run(["git", "-c", "safe.directory=*", "-C", hdir, "apply", patch], capture_output=True, text=True)
+            if a.returncode:
+                return {"status": "error", "summary": f"harness_ref does not apply on the rig: {a.stderr.strip()[:200]}"}
+            st.say(f"harness: applied {base}..{t['harness_ref']}")
+    stopped = {"sig": False}
+
+    def on_term(*_):
+        stopped["sig"] = True
+        raise KeyboardInterrupt
+    old = _sig.signal(_sig.SIGTERM, on_term)
+    rc, to = -1, False
+    try:
+        rc, to = st.run(["bash", "-c", t["cmd"]], cwd=hdir, env=env)
+    except KeyboardInterrupt:
+        st.say("cancelled")
+    finally:
+        _sig.signal(_sig.SIGTERM, old)
+        if t.get("cleanup") and (to or stopped["sig"]):
+            c = subprocess.run(["bash", "-c", t["cleanup"]], cwd=hdir, env=dict(os.environ, **env), capture_output=True,
+                               text=True, timeout=600)
+            st.say(f"cleanup after {'cancel' if stopped['sig'] else 'timeout'}: rc={c.returncode} "
+                   f"{(c.stdout + c.stderr).strip()[-300:]}")
+        if patch:
+            r = subprocess.run(["git", "-c", "safe.directory=*", "-C", hdir, "apply", "-R", patch], capture_output=True,
+                               text=True)
+            st.say("harness: reverted" if r.returncode == 0 else f"harness: REVERT FAILED: {r.stderr.strip()[:300]}")
+    tail = [l for l in st.text().splitlines() if not l.startswith("### ")][-6:]
+    verdict = [l for l in tail if re.search(r"PASS|FAIL|passed|FAILED|RESULT", l)]
+    status = "cancelled" if stopped["sig"] else ("timeout" if to else ("passed" if rc == 0 else "failed"))
+    return {"status": status, "rc": rc, "summary": f"rc={rc} | " + " / ".join(l[:140] for l in (verdict or tail[-2:])),
+            "failure": None if rc == 0 else st.tail()}
 
 
 def do_tox(st):
@@ -585,7 +695,7 @@ def section_at(text, pos, n, before=False):
 
 
 KIND_FN = {"build": do_build, "shell": do_shell, "ctest": do_ctest, "gtest": do_gtest, "standalone": do_standalone,
-           "vstart": do_vstart, "tox": do_tox}
+           "vstart": do_vstart, "tox": do_tox, "kvm": do_kvm}
 
 
 def main(path):

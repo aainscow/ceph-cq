@@ -32,6 +32,12 @@ CREATE TABLE IF NOT EXISTS attempts (
     hold_until REAL DEFAULT 0, hold_by TEXT, hold_why TEXT, ports TEXT, pid INTEGER);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, ts REAL, uid INTEGER, plan_id INTEGER, test_id INTEGER, kind TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY, ts REAL, from_client INTEGER, to_client INTEGER, thread INTEGER, subject TEXT,
+    body TEXT, read REAL DEFAULT 0, plan_id INTEGER);
+CREATE TABLE IF NOT EXISTS features (
+    id INTEGER PRIMARY KEY, ts REAL, client_id INTEGER, title TEXT, body TEXT, state TEXT DEFAULT 'requested',
+    notes TEXT DEFAULT '[]', updated REAL);
 CREATE INDEX IF NOT EXISTS attempts_test ON attempts(test_id);
 CREATE INDEX IF NOT EXISTS tests_plan ON tests(plan_id);
 CREATE INDEX IF NOT EXISTS events_plan ON events(plan_id);
@@ -50,7 +56,7 @@ class DB:
         # columns added after the first release
         for table, col, decl in (("attempts", "unit", "TEXT"), ("builds", "unit", "TEXT"),
                                  ("tests", "stage", "INTEGER DEFAULT 0"), ("tests", "cond", "TEXT"),
-                                 ("tests", "hist_from", "INTEGER DEFAULT 1")):
+                                 ("tests", "hist_from", "INTEGER DEFAULT 1"), ("plans", "review", "TEXT"), ("clients", "role", "TEXT")):
             cols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
