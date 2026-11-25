@@ -162,7 +162,22 @@ class Broker:
         if not name:
             return None
         c = self.db.one("SELECT * FROM clients WHERE uid=? AND name=?", uid, name)
-        if not c or not c.get("seen"):
+        if not c:
+            return None
+        parts = []
+        um = self.db.q("SELECT m.*, f.user fu, f.name fn FROM messages m JOIN clients f ON m.from_client=f.id WHERE "
+                       "m.to_client=? AND m.read=0 ORDER BY m.id", c["id"])
+        if um:
+            last = um[-1]
+            parts.append(f"You have {len(um)} unread cq message(s); the latest from {last['fu']}/{last['fn']}: "
+                         f"\"{last['subject'][:100]}\". Read them now: cq --name \"{c['name']}\" msg inbox")
+        g = self.guide_notice(c)
+        if g:
+            parts.append(g)
+        return "\n\n".join(parts) or None
+
+    def guide_notice(self, c):
+        if not c.get("seen"):
             return None
         seen = jload(c["seen"], {})
         v = self.prompt_versions()
@@ -1036,6 +1051,57 @@ class Broker:
             self.dispatch()
         self.refresh_intake()
         self.auto_upgrade()
+        self.wake_chats()
+
+    last_wake_scan = 0
+
+    def wake_chats(self):
+        """Best effort, like v1's wake: a chat with a message unread for a minute gets a nudge in its Claude Code
+        session (a one-shot relay, run as the chat's user, that SendMessages the session by its name: the chat's cq
+        name). Only a pointer goes out, never the message. At most every wake_interval_s per chat. Chats should
+        not rely on it: they keep `cq msg-wait` running (hello says so)."""
+        w = self.site.get("wake") or {}
+        if not w.get("enabled") or now() - self.last_wake_scan < 30:
+            return
+        self.last_wake_scan = now()
+        with self.lock:
+            rows = self.db.q("SELECT c.*, count(m.id) n, min(m.ts) oldest, max(m.id) lastid FROM clients c JOIN messages m "
+                             "ON m.to_client=c.id AND m.read=0 WHERE c.uid!=0 GROUP BY c.id")
+        for c in rows:
+            if now() - c["oldest"] < w.get("after_s", 60):
+                continue
+            key = f"wake:{c['id']}"
+            st = jload((self.db.one("SELECT v FROM kv WHERE k=?", key) or {}).get("v"), {}) or {}
+            if st.get("lastid") == c["lastid"] or now() - st.get("t", 0) < w.get("interval_s", 900):
+                continue
+            self.db.x("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", key, jdump({"t": now(), "lastid": c["lastid"]}))
+            text = (f"cq on {socket.gethostname()}: you ({c['name']}) have {c['n']} unread cq message(s). Read them: "
+                    f"cq --name \"{c['name']}\" msg inbox  (and keep `cq msg-wait` running in the background so you "
+                    "hear of the next ones).")
+            threading.Thread(target=self.relay, args=(c, text, w), daemon=True).start()
+
+    def relay(self, c, text, w):
+        prompt = ("You are a one-shot message relay. Call the SendMessage tool exactly once, with to set to "
+                  f"\"{c['name']}\" and message set to the text between the BEGIN and END marker lines, copied exactly. "
+                  "If SendMessage is not loaded, load it with ToolSearch first; if no session has that name (ListAgents), "
+                  "do nothing. Then print one line: DELIVERED if the tool reported success, otherwise FAILED: and why."
+                  f"\n-----BEGIN-----\n{text}\n-----END-----")
+        cmd = ["claude", "-p", "--model", w.get("model", "claude-haiku-5-5"), "--permission-mode", "auto",
+               "--no-session-persistence", "--tools", "ListAgents,SendMessage,ToolSearch", "--", prompt]
+        u, g, user = self.user_ids(c["uid"])
+        if self.root_mode and u != 0:
+            home = pwd.getpwuid(u).pw_dir
+            cmd = ["systemd-run", "--quiet", "--wait", "--collect", "--pipe", f"--uid={u}", f"--gid={g}",
+                   f"--setenv=HOME={home}", f"--working-directory={home}", f"--slice=cq-{user}.slice", *cmd]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            res = [l for l in r.stdout.splitlines() if l.startswith(("DELIVERED", "FAILED"))]
+            out = res[-1] if res else f"no result (rc={r.returncode} {r.stderr.strip()[-120:]})"
+        except Exception as e:
+            out = f"relay error {e!r}"
+        with self.lock:
+            self.db.event("wake", f"nudged {c['user']}/{c['name']} about {c['n']} unread message(s): {out}"[:250],
+                          uid=c["uid"])
 
     # ------------------------------------------------------------------ versions and upgrades
     restart_requested = False
@@ -1867,7 +1933,7 @@ class Handler(socketserver.StreamRequestHandler):
                 raise ValueError(f"unknown op {req.get('op')!r}")
             with self.server.broker.lock:
                 rep = fn(uid, req)
-                if req.get("op") not in ("hello", "guide", "news"):
+                if req.get("op") not in ("guide", "news", "msg_inbox", "msg_thread"):
                     try:
                         n = self.server.broker.notice(uid, req.get("name"))
                         if n:

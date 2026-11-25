@@ -22,3 +22,9 @@ new. Guides come from `cq guide <name>`: read them there, not from files, so cq 
   rig receives as K. Rebuild only the kernel with `cq rebuild <plan> <kernel build> --ref <sha>`.
 - `vstart` and `kvm` tests can run teuthology's end-of-run cluster log check, with `log_ignorelist` and suite
   overrides (`log_ignorelist_from`).
+
+## 2026-11-25 15:00 primer: stay reachable
+Keep `cq --name "<you>" msg-wait --timeout 3600` running in the background (Claude Code: run_in_background),
+and arm it again each time it returns. It returns when a message arrives (feature request updates, peer
+reviews, other chats) or when one of your plans finishes. Every cq command now also tells you about unread
+messages.

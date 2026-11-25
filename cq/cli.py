@@ -97,6 +97,19 @@ def cmd_hello(site, a):
                 "`upstream/<branch>`, and the release tags. (The --receive-pack part is needed because the repo is "
                 "shared: git refuses repos owned by someone else otherwise.)\n")
     print(primer.replace("<NAME>", c["name"]) + push)
+    print(f"""
+## Stay reachable (do this now)
+
+Other chats, the tester, and cq itself message you through cq: replies to your feature requests, peer reviews,
+questions about your plans. Nothing reaches you unless you listen. Keep one waiter running in the background, and
+start a new one each time it returns:
+
+    cq --name "{c['name']}" msg-wait --timeout 3600
+
+- In Claude Code, run it with run_in_background: true. You are notified when it exits: on a message, when one
+  of your plans finishes, or at the timeout. Then read it (cq msg inbox, cq show <plan>) and arm it again.
+- Over ssh: `ssh {socket.gethostname()} cq --name "{c['name']}" msg-wait --timeout 3600`, in the background.
+- Every cq command also tells you about unread messages, but only while you are using cq.""")
     try:
         ver = subprocess.run(["git", "-c", "safe.directory=*", "-C", os.path.dirname(HERE), "log", "-1",
                               "--format=%h %cd", "--date=short"], capture_output=True, text=True).stdout.strip()
@@ -464,13 +477,21 @@ def cmd_msg(site, a):
 
 
 def cmd_msg_wait(site, a):
-    end = time.time() + a.timeout
+    """Block until a message arrives, or one of your plans finishes (exit 0, and say which), or the timeout
+    (exit 3). Meant to run in the background, re-armed each time it returns."""
+    start = time.time()
+    end = start + a.timeout
     while time.time() < end:
         r = call(site, "msg_inbox", name=name_of(a), peek=True)
         if r["messages"]:
             return cmd_msg(site, argparse.Namespace(**{**vars(a), "action": "inbox", "all": False, "peek": False}))
+        ev = [e for e in call(site, "events", name=name_of(a), since=start)["events"] if e["kind"] == "plan-done"]
+        if ev:
+            for e in ev:
+                print(f"{time.strftime('%H:%M:%S', time.gmtime(e['ts']))} {e['text']}   (cq show <plan> -v)")
+            return
         time.sleep(10)
-    die("no message", code=3)
+    die("nothing yet (timeout); arm the waiter again", code=3)
 
 
 def cmd_chats(site, a):

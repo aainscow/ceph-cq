@@ -132,6 +132,7 @@ not. The user reads your answers.
 ## Talking to other chats, and asking for features
 
     cq chats                                   # who uses cq
+    cq msg-wait --timeout 3600                 # in the background, always: returns on a message or when a plan ends
     cq msg send --to <user/name> --subject "..." <text>     # or - for stdin
     cq msg inbox     cq msg thread --id N     cq msg-wait   # block until a message comes
 

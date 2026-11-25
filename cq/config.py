@@ -25,6 +25,7 @@ DEFAULTS = {
     "upgrade_source": None,           # where the broker gets new versions (a git URL or a root/sudo-owned repo)
     "upgrade_ref": "main",
     "upgrade_check_minutes": 30,      # check the source this often; never a downgrade
+    "wake": {"enabled": False},       # nudge chats with unread messages: {enabled, model, after_s, interval_s}
     "prompts_dir": None,              # the guides cq serves; default: the install's prompts/
     "kvm": None,                      # the KVM rig: {harness, setup, harness_base}; kind: kvm (root, sudo users only)
     "known_failures": [],             # [{test: <regex>, why: <reason>, tree: <optional>}]: failed -> known-fail

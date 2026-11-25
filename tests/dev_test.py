@@ -289,6 +289,21 @@ tests:
         peer("feature", "approve", str(fid), "--note", "approved by the user in the tester's chat")
         check("approved" in cq("msg", "inbox"), "the requester is told at each step")
 
+        print("staying reachable: notices of unread messages, msg-wait")
+        peer("msg", "send", "--to", NAME, "--subject", "ping from the peer", "are you there?")
+        r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=ENV)
+        check("1 unread cq message" in r.stderr and "ping from the peer" in r.stderr,
+              "any cq command tells a chat about its unread messages")
+        cq("msg", "inbox")
+        r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=ENV)
+        check("unread cq message" not in r.stderr, "the notice goes once the messages are read")
+        w = subprocess.Popen([*CQ, "--name", NAME, "msg-wait", "--timeout", "120"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=ENV)
+        time.sleep(2)
+        cq("submit", "-", inp="name: pwait\nreview: {skip: dev}\ntests: {e: {kind: shell, cmd: 'true'}}\n")
+        o, _ = w.communicate(timeout=120)
+        check(w.returncode == 0 and "plan pwait done" in o, "msg-wait returns when one of your plans finishes")
+
         print("guidance changes: notices, news, broadcast")
         cq("guide", "plan")
         r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=ENV)
