@@ -4,21 +4,39 @@ A Ceph test service for a shared build host. Chats (Claude Code or any agent) at
 plans**, and drive the debugging themselves. cq builds, schedules, runs and records everything, with no AI in its
 loop. See [DESIGN.md](DESIGN.md).
 
-**Status: phase 1** (service core) of DESIGN.md §12:
-- **Broker:** one root `cq-broker` per host holds the common queue. Identity comes from `SO_PEERCRED`; it does
-  fair share between users, and port and slot leases. Every step runs as the submitting user through
-  `systemd-run --uid` in a per-user slice.
-- **Plans:** builds (git worktrees, cmake/ninja, shared ccache, one clean retry) and tests (`ctest`, `gtest`,
-  `standalone`, `shell`, `vstart` clusters with gtest, io_sequence and shell workloads).
-- **Per-test status and history:** re-runs, `flaky` detection, a 0-tests-ran guard, skip counts and reasons,
-  `expect: fail` (with `script_from`), automatic base runs with a verdict, port locks for hard-coded
-  standalone ports, `alone`.
-- **Housekeeping:** `hold`, `clean`, `top`, `hello`, `setup`.
+**Status (2026-11-25): in production on one shared build host**:
+- **Done:** phases 1 to 3 of DESIGN.md, plus parts of 4 and 6.
+- **Broker:**
+  - a root `cq-broker`, run from a root-owned install (`/opt/ceph-cq`, updated with `bin/cq-deploy`);
+  - one common queue, identity from `SO_PEERCRED`, fair share between users;
+  - port, cluster and build leases;
+  - every step runs as the submitting user in its own systemd unit, in a per-user slice;
+  - a restart or crash re-adopts running steps.
+- **Shared intake repo:** anyone pushes to `cq-in/<user>/...`, and upstream's branches and tags are fetched in.
+  Builds use per-user bare repos (git alternates): worktrees are never registered in anyone's repo.
+- **Plans:**
+  - builds: worktrees, cmake/ninja, a shared ccache per toolchain, one clean retry, external builds used as-is;
+  - kinds: `ctest`, `gtest`, `standalone`, `shell`, `tox`, and `vstart` clusters (gtest, io_sequence and
+    shell workloads);
+  - sequences with conditions.
+- **Results:**
+  - per-test status and history, re-runs, `flaky` detection, `--reset-history`;
+  - a 0-tests-ran guard, skip names and reasons;
+  - `expect: fail` with `script_from`, automatic base runs with a verdict;
+  - port locks, `alone`.
+- **Debug services:** logs / cat / grep, `diff` (against the base run or another attempt), `env`; cores
+  attributed to their step's own unit, with a backtrace; vstart `keep_on_fail`, `exec`, `release-cluster`.
+- **Sharing:** `hold`, `clean` (anyone's unheld logs, builds nothing needs), automatic cleanup under the disk
+  floor, `pkg` (dnf/pip installs by the root broker, visible to all), `top`.
+- **Guides:** `hello` and `guide` (plan, areas, debug, pitfalls).
+
+**Not yet:** prompt feedback and the PR service (DESIGN §9.4), KVM and kernel builds, local teuthology, build
+flavours (pwl, asan, crimson), the optional tester-agent role.
 
 ## Install on a host
 
 ```bash
-git clone <this repo> /opt/ceph-cq
+sudo git clone <this repo> /opt/ceph-cq        # root-owned: the broker runs as root
 sudo /opt/ceph-cq/bin/cq setup                    # writes /etc/cq/site.yaml if missing; checks the host
 sudoedit /etc/cq/site.yaml                         # add your trees (see below)
 sudo /opt/ceph-cq/bin/cq setup --install-service   # group cq, shared ccache, cq-broker.service
