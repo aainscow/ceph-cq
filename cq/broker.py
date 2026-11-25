@@ -471,6 +471,8 @@ class Broker:
                 self.finish_attempt(a["id"], {"status": "blocked", "summary": f"build {b['name']} failed: "
                                               f"{b['summary'] or ''}"[:200]})
                 continue
+            if b["status"] == "pending" and self.ready_external(b):
+                b = self.db.one("SELECT * FROM builds WHERE id=?", a["build_id"])
             if b["status"] != "ready":
                 if b["status"] == "pending" and builds_running < self.site["max_builds"]:
                     if self.start_build(b):
@@ -650,6 +652,25 @@ class Broker:
         """cq's bare repo for a tree (worktrees are registered there, not in the user's source repo)."""
         base = os.path.join(self.site.root, "shared") if b["shared"] else self.site.user_dir(b["uid"])
         return os.path.join(base, "repos", f"{b['tree']}.git")
+
+    def ready_external(self, b):
+        """An external build used as-is (build: false) needs no build slot: check its HEAD here and mark it ready
+        (or failed) at once. Returns True if it decided."""
+        tree = self.site.trees.get(b["tree"]) or {}
+        if not tree.get("external_build") or tree.get("build", True):
+            return False
+        bdir = tree["external_build"]
+        r = subprocess.run(["git", "-c", "safe.directory=*", "-C", os.path.dirname(bdir.rstrip("/")), "rev-parse", "HEAD"],
+                           capture_output=True, text=True)
+        head = r.stdout.strip()
+        if head == b["sha"]:
+            self.db.x("UPDATE builds SET status='ready', path=?, built=?, summary=? WHERE id=?", bdir, now(),
+                      f"external build {bdir} at {head[:11]} used as-is", b["id"])
+        else:
+            self.db.x("UPDATE builds SET status='failed', summary=? WHERE id=?",
+                      f"external build {bdir} is at {head[:11]}, not {b['sha'][:11]}; cq does not switch external trees",
+                      b["id"])
+        return True
 
     def build_log_dir(self, b):
         return os.path.join(self.site.runs_dir(b["uid"]), f"plan-{b['plan_id']}", f"build-{b['name']}")
