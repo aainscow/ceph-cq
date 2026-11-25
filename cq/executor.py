@@ -313,15 +313,16 @@ def do_tox(st):
     Each failing env and each FAILED/ERROR pytest id is reported, so a diff against base compares them one by one."""
     s, t = st.s, st.s["test"]
     d = t.get("dir", "src/pybind/mgr")
-    paths = t.get("paths") or ["src/pybind", "src/python-common", "src/cephadm", "src/ceph-volume", "monitoring",
-                               "qa", "doc", d]
-    paths = sorted(set(paths))
+    # the whole commit by default (tox configs reach for files all over the tree, e.g. src/mypy-constrains.txt);
+    # git leaves the submodules out, and the copy is deleted after the run. `paths` narrows it.
     tree = os.path.join(st.dir, "src")
     os.makedirs(tree, exist_ok=True)
-    ls = subprocess.run(["git", "-c", "safe.directory=*", "-C", s["repo"], "ls-tree", "--name-only", s["sha"], *paths],
-                        capture_output=True, text=True).stdout.split()
-    if not ls:
-        return {"status": "error", "summary": f"none of {paths} exist at {s['sha'][:11]}"}
+    ls = []
+    if t.get("paths"):
+        ls = subprocess.run(["git", "-c", "safe.directory=*", "-C", s["repo"], "ls-tree", "--name-only", s["sha"],
+                             *sorted(set(t["paths"] + [d]))], capture_output=True, text=True).stdout.split()
+        if not ls:
+            return {"status": "error", "summary": f"none of {t['paths']} exist at {s['sha'][:11]}"}
     rc, _ = st.run(f"git -c safe.directory='*' -C {sh(s['repo'])} archive {s['sha']} {' '.join(sh(p) for p in ls)} "
                    f"| tar -x -C {sh(tree)}", cwd=st.dir, shell=True, timeout=900)
     if rc:
