@@ -46,3 +46,9 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
   concurrent standalone run, an `expect: fail` "failing as expected" included, may not be real: re-run it.
 - Each attempt now runs in its own view of the build dir (`<attempt>/cwd`: links to bin, lib and so on), with its
   own `td`.
+
+## 2026-11-26 15:55 primer: why a test waits, and what the disk-floor cleanup keeps
+- The queue now says when a standalone test waits for a hard-coded port another test holds (same script, run twice),
+  or for the host's vstart cluster limit.
+- Below the disk floor, cq's automatic cleanup no longer deletes failure logs younger than 24 h, nor any log of a
+  plan still active. A `cq hold` still protects logs for longer.

@@ -1069,6 +1069,7 @@ class Broker:
         self.wake_chats()
 
     last_wake_scan = 0
+    last_floor_warn = 0
 
     def wake_chats(self):
         """Best effort, like v1's wake: a chat with a message unread for a minute gets a nudge in its Claude Code
@@ -1354,16 +1355,32 @@ class Broker:
             return
         if a["kind"] == "vstart" and sum(1 for r in self.running.values() if r.get("test_kind") == "vstart") \
                 >= self.site["max_clusters"]:
+            self.set_waiting(a, f"the host's cluster limit ({self.site['max_clusters']} vstart clusters) is reached")
             return
         locks = []
         if a["kind"] == "standalone":
             locks = self.script_ports(b, spec)
-            if any(p in self.locked_ports for p in locks):
+            held = [p for p in locks if p in self.locked_ports]
+            if held:
+                self.set_waiting(a, f"the script's hard-coded port {held[0]} is in use by "
+                                    f"{self.holder_name(self.locked_ports[held[0]])}")
                 return
         if self.start_attempt(a, b, spec, locks):
             per_uid[a["uid"]] = per_uid.get(a["uid"], 0) + 1
             if a["alone"]:
                 return "stop"
+
+    def set_waiting(self, a, why):
+        if a["summary"] != f"waiting: {why}":
+            self.db.x("UPDATE attempts SET summary=? WHERE id=?", f"waiting: {why}", a["id"])
+
+    def holder_name(self, key):
+        if key and key[0] == "a":
+            r = self.db.one("SELECT t.name, p.name pname FROM attempts a JOIN tests t ON a.test_id=t.id JOIN plans p "
+                            "ON t.plan_id=p.id WHERE a.id=?", key[1])
+            if r:
+                return f"{r['pname']}/{r['name']}"
+        return "another step"
 
     def kvm_refusal(self, uid):
         """KVM rig steps run as root: only for users who already have sudo here (so it is no escalation), and only
@@ -1663,7 +1680,7 @@ class Broker:
         with open(sp, "w") as f:
             json.dump(step, f)
         self.chown(sp, a["uid"])
-        self.db.x("UPDATE attempts SET status='running', started=?, dir=?, sha=?, ports=? WHERE id=?",
+        self.db.x("UPDATE attempts SET status='running', summary=NULL, started=?, dir=?, sha=?, ports=? WHERE id=?",
                   now(), d, b["sha"] if b else None, jdump({"base": block, "locked": locks}), a["id"])
         self.db.x("UPDATE tests SET status='running' WHERE id=?", a["test_id"])
         self.spawn(a["uid"], sp, key, "test", block, locks, alone=bool(a["alone"]), as_root=a["kind"] == "kvm")
@@ -1930,11 +1947,24 @@ class Broker:
         floor = self.site["min_free_gb"] * 2**30
         if shutil.disk_usage(self.site.disk_path).free >= floor:
             return
-        order = self.cleanable_builds() + self.cleanable_logs({"status": "passed"}) + self.cleanable_logs({})
+        # what a chat may still be reading goes last, or not at all: failure logs younger than floor_keep_failed_h
+        # and every log of a plan still active (2026-11-26: a failure's logs went minutes after it failed)
+        keep_h = float(self.site.get("floor_keep_failed_h", 24))
+        active = {r["id"] for r in self.db.q("SELECT id FROM attempts a WHERE a.test_id IN (SELECT t.id FROM tests t "
+                                              "JOIN plans p ON t.plan_id=p.id WHERE p.state NOT IN ('done','cancelled'))")}
+        old_enough = {it["id"] for it in self.cleanable_logs({"older_than_h": keep_h})}
+        order = self.cleanable_builds() + \
+            [it for it in self.cleanable_logs({"status": "passed"}) if it["id"] not in active] + \
+            [it for it in self.cleanable_logs({}) if it["id"] not in active and it["id"] in old_enough]
         for it in order:
             if shutil.disk_usage(self.site.disk_path).free >= floor * 1.2:
-                break
+                return
             self.delete_item(it, by="cq (disk below the floor)")
+        if shutil.disk_usage(self.site.disk_path).free < floor and now() - self.last_floor_warn > 3600:
+            self.last_floor_warn = now()
+            self.db.event("host", f"disk below the floor ({self.site['min_free_gb']} GB) and only logs still in use "
+                          f"are left (active plans, failures under {keep_h:g} h): free space outside cq, or "
+                          f"`cq clean logs` what you have read")
 
 
 def du(path):
