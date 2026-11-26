@@ -1107,16 +1107,32 @@ class Broker:
         cmd = [exe, "-p", "--model", w.get("model", "claude-haiku-5-5"), "--permission-mode", "auto",
                "--no-session-persistence", "--tools", "ListAgents,SendMessage,ToolSearch", "--", prompt]
         u, g, user = self.user_ids(c["uid"])
+        outfile = None
         if self.root_mode and u != 0:
             home = pwd.getpwuid(u).pw_dir
-            # a unit may not exec a binary labelled as home data (SELinux data_home_t: exit 203), but bash may
-            cmd = ["/bin/bash", "-c", 'exec "$0" "$@"', *cmd]
-            cmd = ["systemd-run", "--quiet", "--wait", "--collect", "--pipe", f"--uid={u}", f"--gid={g}",
-                   f"--setenv=HOME={home}", f"--working-directory={home}", f"--slice=cq-{user}.slice", *cmd]
+            udir = self.site.user_dir(c["uid"])
+            self.mkdir_for(udir, c["uid"])
+            outfile = os.path.join(udir, "relay.out")
+            # - a unit may not exec a binary labelled as home data (SELinux data_home_t: exit 203), but bash may;
+            # - the broker (unconfined_service_t) may not hand systemd a pipe or file (--pipe: "Connection reset by
+            #   peer"), and systemd may not create files here (default_t), so the unit writes its own output
+            cmd = ["/bin/bash", "-c", 'exec "$0" "$@" >"$CQ_RELAY_OUT" 2>&1', *cmd]
+            cmd = ["systemd-run", "--quiet", "--wait", "--collect", f"--uid={u}", f"--gid={g}",
+                   f"--setenv=HOME={home}", f"--setenv=CQ_RELAY_OUT={outfile}", f"--working-directory={home}",
+                   f"--slice=cq-{user}.slice", *cmd]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
-            res = [l for l in r.stdout.splitlines() if l.startswith(("DELIVERED", "FAILED"))]
-            out = res[-1] if res else f"no result (rc={r.returncode} {r.stderr.strip()[-120:]})"
+            text_out, err = r.stdout, r.stderr
+            if outfile:
+                try:
+                    with open(outfile, errors="replace") as fh:
+                        text_out = fh.read()
+                    os.unlink(outfile)
+                except OSError:
+                    pass
+                err = err or text_out
+            res = [l for l in text_out.splitlines() if l.startswith(("DELIVERED", "FAILED"))]
+            out = res[-1] if res else f"no result (rc={r.returncode} {err.strip()[-120:]})"
         except Exception as e:
             out = f"relay error {e!r}"
         with self.lock:
