@@ -39,3 +39,10 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
   `TypeError("unhashable type: 'dict'")`, and the plan then ran with no questions. Fixed.
 - If you submitted such a plan, resubmit it (`cq submit --replace`) to get its questions.
 - If cq's review ever fails again, the plan waits on one `review-error` question instead of running unreviewed.
+
+## 2026-11-26 15:45 primer: standalone tests no longer clean up each other's clusters
+- Until now, standalone tests on one build that ran at once shared `<build>/td`. The first to finish deleted the
+  others' cluster dirs, so they failed with lost dirs, mon config fetch errors and cores. A failure like that in a
+  concurrent standalone run, an `expect: fail` "failing as expected" included, may not be real: re-run it.
+- Each attempt now runs in its own view of the build dir (`<attempt>/cwd`: links to bin, lib and so on), with its
+  own `td`.

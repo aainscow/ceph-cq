@@ -364,31 +364,32 @@ def do_standalone(st):
         # a script from another build (e.g. base code + the branch's test): it must still source this build's
         # ceph-helpers.sh, which it does through $CEPH_ROOT.
         st.say(f"script from {script_src}, run against {bdir}")
-    td = prepare_td(st, bdir, ram=not t.get("disk"))
-    before = set(os.listdir(td)) if os.path.isdir(td) else set()
-    t0 = time.time()
-    rc, to = st.run(["bash", "-x", path, *funcs], cwd=bdir,
-                    env=ceph_env(bdir, dict(t.get("env") or {}, CQ_PORT_BASE=str(s["port_base"]))))
-    # the script's cluster dirs (td/<name>): keep their daemon logs when it failed, then remove them (a failed
-    # script leaves them behind, and a re-run of the same script would trip over them)
-    made = []
-    if os.path.isdir(td):
-        for e in os.listdir(td):
-            p = os.path.join(td, e)
-            if e not in before or (os.path.isdir(p) and os.path.getmtime(p) >= t0 - 5):
-                made.append(p)
-    if rc != 0 and made:
-        import tarfile
-        with tarfile.open(os.path.join(st.dir, "td-logs.tgz"), "w:gz") as tf:
-            for p in made:
-                for dp, _, fs in os.walk(p):
-                    for f in fs:
-                        if f.endswith(".log") or f in ("ceph.conf",):
-                            fp = os.path.join(dp, f)
-                            tf.add(fp, arcname=os.path.relpath(fp, td))
-        st.say(f"kept the daemon logs of {len(made)} test dir(s) in td-logs.tgz")
-    for p in made:
-        shutil.rmtree(p, ignore_errors=True)
+    # each attempt has its own td: attempts on one build run at once, and must never see (or clean up) each
+    # other's cluster dirs (2026-11-26: the first to finish removed a sibling's td/osd-pool-migrate)
+    run_dir, td, td_real = prepare_td(st, bdir, ram=not t.get("disk"))
+    import signal as _sig
+
+    def on_term(*_):
+        raise SystemExit(143)         # a cancel or timeout: still remove this attempt's td (RAM) on the way out
+    old_term = _sig.signal(_sig.SIGTERM, on_term)
+    try:
+        rc, to = st.run(["bash", "-x", path, *funcs], cwd=run_dir,
+                        env=ceph_env(bdir, dict(t.get("env") or {}, CQ_PORT_BASE=str(s["port_base"]))))
+        # keep the daemon logs of a failed script's cluster dirs
+        made = sorted(os.path.join(td, e) for e in os.listdir(td)) if os.path.isdir(td) else []
+        if rc != 0 and made:
+            import tarfile
+            with tarfile.open(os.path.join(st.dir, "td-logs.tgz"), "w:gz") as tf:
+                for p in made:
+                    for dp, _, fs in os.walk(p):
+                        for f in fs:
+                            if f.endswith(".log") or f in ("ceph.conf",):
+                                fp = os.path.join(dp, f)
+                                tf.add(fp, arcname=os.path.relpath(fp, td))
+            st.say(f"kept the daemon logs of {len(made)} test dir(s) in td-logs.tgz")
+    finally:
+        _sig.signal(_sig.SIGTERM, old_term)
+        cleanup_run_dir(run_dir, td_real)
     text = st.text()
     fail_at = re.findall(r"^\S+\.sh:\d+: (TEST_\w+):\s+return 1", text, re.M)
     crash = sum(1 for l in text.splitlines() if re.search(r"Caught signal|FAILED ceph_assert", l)
@@ -404,26 +405,40 @@ def do_standalone(st):
 
 
 def prepare_td(st, bdir, ram=True):
-    """Standalone scripts keep their clusters in <build>/td. Point it at RAM (fast) unless the test asked for
-    disk, the way v1 did; a td that already holds something stays as it is."""
-    td = os.path.join(bdir, "td")
-    if not ram or os.path.islink(td):
-        return td
-    if os.path.isdir(td):
-        if os.listdir(td):
-            return td
-        try:
-            os.rmdir(td)
-        except OSError:
-            return td
-    target = os.path.join(st.s["cluster_ram_dir"], str(os.getuid()), "td",
-                          re.sub(r"[^\w]+", "_", os.path.realpath(bdir)).strip("_")[-120:])
-    os.makedirs(target, exist_ok=True)
-    try:
-        os.symlink(target, td)
-    except OSError:
-        pass
-    return td
+    """Standalone scripts run in the build dir and keep their clusters in ./td. Each attempt gets its own copy
+    of that view: <attempt>/cwd, a symlink to every entry of the build dir but td, and its own td (in RAM, the
+    way v1 did, unless the test asked for disk). Scripts use ./bin, ./lib and ./td, so they work as in the build
+    dir. Returns (run dir, td, the td's real dir)."""
+    run_dir = os.path.join(st.dir, "cwd")
+    shutil.rmtree(run_dir, ignore_errors=True)
+    os.makedirs(run_dir)
+    for e in os.listdir(bdir):
+        if e != "td":
+            os.symlink(os.path.join(bdir, e), os.path.join(run_dir, e))
+    td = os.path.join(run_dir, "td")
+    if not ram:
+        os.makedirs(td)
+        return run_dir, td, td
+    real = os.path.join(st.s["cluster_ram_dir"], str(os.getuid()), "td",
+                        re.sub(r"[^\w]+", "_", os.path.realpath(st.dir)).strip("_")[-120:])
+    shutil.rmtree(real, ignore_errors=True)
+    os.makedirs(real)
+    os.symlink(real, td)
+    return run_dir, td, real
+
+
+def cleanup_run_dir(run_dir, td_real):
+    """Remove an attempt's td and its view of the build dir: only links and the attempt's own td, never what
+    they point to."""
+    shutil.rmtree(td_real, ignore_errors=True)
+    if os.path.isdir(run_dir):
+        for e in os.listdir(run_dir):
+            p = os.path.join(run_dir, e)
+            if os.path.islink(p):
+                os.unlink(p)
+            else:
+                shutil.rmtree(p, ignore_errors=True)    # files a script left in its cwd
+        os.rmdir(run_dir)
 
 
 def do_kvm(st):

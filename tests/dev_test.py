@@ -264,6 +264,10 @@ tests:
         t = wait_done("pconc")
         check(t["slow"]["status"] == "passed" and t["fast"]["status"] == "passed",
               "standalone scripts running at once on one build keep their own td dirs")
+        ram_td = os.path.join(work, "clusters-ram", str(os.getuid()), "td")
+        left = [e for e in (os.listdir(ram_td) if os.path.isdir(ram_td) else []) if "pconc" in e]
+        check(not left and not os.path.exists(os.path.join(t["slow"]["attempts"][-1]["dir"], "cwd")),
+              f"an attempt removes its own RAM td and run dir {left}")
         out = subprocess.run([*CQ, "--name", NAME, "locked", "--", "echo", "alone-ok"], capture_output=True, text=True,
                              env=ENV, timeout=120)
         check(out.returncode == 0 and "alone-ok" in out.stdout, "cq locked runs a command and prints its output")
