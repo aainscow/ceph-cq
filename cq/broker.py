@@ -1078,15 +1078,19 @@ class Broker:
                 continue
             key = f"wake:{c['id']}"
             st = jload((self.db.one("SELECT v FROM kv WHERE k=?", key) or {}).get("v"), {}) or {}
-            if st.get("lastid") == c["lastid"] or now() - st.get("t", 0) < w.get("interval_s", 900):
+            # one nudge per new message; a nudge that did not get through is retried (up to 3 tries)
+            same = st.get("lastid") == c["lastid"]
+            if (same and (st.get("ok", False) or st.get("tries", 1) >= 3)) or now() - st.get("t", 0) < w.get("interval_s", 900):
                 continue
-            self.db.x("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", key, jdump({"t": now(), "lastid": c["lastid"]}))
+            tries = st.get("tries", 1) + 1 if same else 1
+            self.db.x("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", key,
+                      jdump({"t": now(), "lastid": c["lastid"], "ok": False, "tries": tries}))
             text = (f"cq on {socket.gethostname()}: you ({c['name']}) have {c['n']} unread cq message(s). Read them: "
                     f"cq --name \"{c['name']}\" msg inbox  (and keep `cq msg-wait` running in the background so you "
                     "hear of the next ones).")
-            threading.Thread(target=self.relay, args=(c, text, w), daemon=True).start()
+            threading.Thread(target=self.relay, args=(c, text, w, key, tries), daemon=True).start()
 
-    def relay(self, c, text, w):
+    def relay(self, c, text, w, key=None, tries=1):
         prompt = ("You are a one-shot message relay. Call the SendMessage tool exactly once, with to set to "
                   f"\"{c['name']}\" and message set to the text between the BEGIN and END marker lines, copied exactly. "
                   "If SendMessage is not loaded, load it with ToolSearch first; if no session has that name (ListAgents), "
@@ -1116,8 +1120,12 @@ class Broker:
         except Exception as e:
             out = f"relay error {e!r}"
         with self.lock:
-            self.db.event("wake", f"nudged {c['user']}/{c['name']} about {c['n']} unread message(s): {out}"[:250],
-                          uid=c["uid"])
+            if key and out.startswith("DELIVERED"):
+                st = jload((self.db.one("SELECT v FROM kv WHERE k=?", key) or {}).get("v"), {}) or {}
+                st["ok"] = True
+                self.db.x("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", key, jdump(st))
+            self.db.event("wake", f"nudged {c['user']}/{c['name']} about {c['n']} unread message(s)"
+                          f"{f' (try {tries})' if tries > 1 else ''}: {out}"[:250], uid=c["uid"])
 
     # ------------------------------------------------------------------ versions and upgrades
     restart_requested = False

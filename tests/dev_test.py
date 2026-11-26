@@ -93,7 +93,7 @@ int main(int c, char **v) {
 
 def main():
     global ENV
-    work = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="cq-dev-test-")
+    work = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="cq-dev-test-", dir=os.environ.get("CQ_TEST_DIR") or os.path.dirname(REPO))  # /tmp may be noexec
     toy = os.path.join(work, "toy")
     make_toy(toy)
     site = os.path.join(work, "site.yaml")
