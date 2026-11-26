@@ -33,3 +33,9 @@ messages.
 Use the title the user sees for your chat (Claude Code: the /rename name), not your working directory or a
 handle: it is how the user tells which chat your work comes from. If yours isn't that, fix it:
 `cq hello --name "<the title>" --was "<your old name>"` (your plans and messages move with you).
+
+## 2026-11-26 14:40 areas: the review no longer crashes on src/osd changes
+- Since 11-25, any plan whose branch changed src/osd (the osd, ec, peering and osdmap areas) crashed the review with
+  `TypeError("unhashable type: 'dict'")`, and the plan then ran with no questions. Fixed.
+- If you submitted such a plan, resubmit it (`cq submit --replace`) to get its questions.
+- If cq's review ever fails again, the plan waits on one `review-error` question instead of running unreviewed.

@@ -340,7 +340,16 @@ class Broker:
             self.db.x("UPDATE plans SET review=? WHERE id=?", jdump(rv), pid)
             return rv
         resolved = {b["name"]: (b["tree"], b["sha"]) for b in self.db.q("SELECT * FROM builds WHERE plan_id=?", pid)}
-        qs = reviewmod.questions(spec, resolved, lambda tree: planmod.tree_repo(self.site, tree))
+        try:
+            qs = reviewmod.questions(spec, resolved, lambda tree: planmod.tree_repo(self.site, tree))
+        except Exception as e:
+            # a bug in cq's review must not let a plan run unreviewed: it waits, with the error as its question
+            print(f"cq-broker: review of plan {pid} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+            self.db.event("host", f"cq's plan review failed on plan {p['name']} ({e!r}): a cq bug, tell the tester"[:250],
+                          uid=p["uid"])
+            qs = [{"id": "review-error", "text": f"cq's own review failed on this plan ({e!r}), so it could not ask "
+                   "its questions. This is a cq bug: tell the tester (cq msg send --to <tester> ...). Meanwhile, say "
+                   "which areas your branch changes and which tests cover them, and the plan runs."}]
         answers = {q["id"]: (carried or {}).get(q["id"]) for q in qs if (carried or {}).get(q["id"])}
         for q in qs:
             a = (spec.get("review") or {}).get("answers", {}).get(q["id"])

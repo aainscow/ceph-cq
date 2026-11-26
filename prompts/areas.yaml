@@ -11,7 +11,7 @@
   suggest: "unittest_ecbackend; a vstart cluster with an erasure pool (FastEC and legacy), io_sequence, librados API gtests on it; standalone erasure-code/*.sh"
 - name: osd
   paths: [src/osd/]
-  covered_by: [unittest_osd, unittest_peeringstate, '"script": "osd/', ceph_test_rados, kind": "vstart"]
+  covered_by: [unittest_osd, unittest_peeringstate, '"script": "osd/', ceph_test_rados, '"kind": "vstart"']
   suggest: "unittest_peeringstate / unittest_osd*; standalone osd/*.sh; a vstart cluster with librados API gtests and OSD restarts"
 - name: peering
   paths: [src/osd/PeeringState, src/osd/PG.cc, src/osd/PG.h, src/osd/PrimaryLogPG]
