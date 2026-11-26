@@ -55,6 +55,7 @@ def wait_done(name, timeout=180):
 
 def make_toy(d):
     os.makedirs(f"{d}/qa/standalone/misc")
+    os.makedirs(f"{d}/qa/standalone/conc")
     files = {
         "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
                           "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)\nadd_executable(fake_gtest fake.c)\n"
@@ -77,6 +78,10 @@ int main(int c, char **v) {
         "qa/standalone/misc/pass.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\nTEST_ok() { echo fine; }\nTEST_ok\n',
         "qa/standalone/misc/leaves.sh": '#!/bin/bash\nmkdir -p td/leaves && echo daemon-log > td/leaves/osd.0.log\n'
                                         'TEST_x() { return 1; }\nTEST_x\n',
+        # two scripts that run at once on one build: the fast one must not clean up the slow one's cluster dir
+        "qa/standalone/conc/slow.sh": '#!/bin/bash\nmkdir -p td/slow && echo log > td/slow/osd.0.log\nsleep 8\n'
+                                      'TEST_dir_kept() { test -f td/slow/osd.0.log || return 1; }\nTEST_dir_kept\n',
+        "qa/standalone/conc/fast.sh": '#!/bin/bash\nmkdir -p td/fast\nsleep 2\n',
         "qa/standalone/misc/bug.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\n'
                                      'TEST_bug() { test -f $CEPH_ROOT/FIXED || return 1; }\nTEST_bug\n',
     }
@@ -248,6 +253,17 @@ tests:
         check(os.path.exists(os.path.join(d, "td-logs.tgz")) and not os.path.exists(os.path.join(bdir, "td", "leaves")),
               "a failed standalone keeps its td logs and leaves no td dir behind")
         check(t["nob"]["status"] == "passed", "a shell test needs no build")
+        cq("submit", "-", inp="""
+name: pconc
+review: {skip: dev}
+builds: {b: {tree: toy, ref: fix}}
+tests:
+  slow: {kind: standalone, build: b, script: conc/slow.sh}
+  fast: {kind: standalone, build: b, script: conc/fast.sh}
+""")
+        t = wait_done("pconc")
+        check(t["slow"]["status"] == "passed" and t["fast"]["status"] == "passed",
+              "standalone scripts running at once on one build keep their own td dirs")
         out = subprocess.run([*CQ, "--name", NAME, "locked", "--", "echo", "alone-ok"], capture_output=True, text=True,
                              env=ENV, timeout=120)
         check(out.returncode == 0 and "alone-ok" in out.stdout, "cq locked runs a command and prints its output")
