@@ -98,6 +98,9 @@ int main(int c, char **v) {
     # a branch whose build is slow (for a rebuild while it builds)
     sh("git checkout -q -b slow base && touch SLOW && git add SLOW && git -c user.name=t -c user.email=t@t commit -qm slow "
        "&& git checkout -q main", cwd=d)
+    # a commit two plans build separately (a cleanup must not delete it under the one still waiting for it)
+    sh("git branch share fix && git checkout -q share && git -c user.name=t -c user.email=t@t commit -q --allow-empty "
+       "-m share && git checkout -q main", cwd=d)
 
 
 def main():
@@ -309,6 +312,24 @@ tests:
         a = t["bug"]["attempts"][-1]
         check(t["bug"]["status"] == "passed" and (a.get("sha") or "").startswith(fix_sha[:11]),
               f"a rebuild during a build: tests run on the new ref, not the old build ({t['bug']['status']}, {a.get('sha')})")
+        print("a cleanup keeps a build that a waiting test of another plan needs")
+        share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
+        cq("submit", "-", inp="name: pshA\n" + share)
+        wait_done("pshA")
+        cq("clean", "builds")                       # pshA's row is now deleted, as after a floor cleanup
+        cq("submit", "-", inp="name: pshB\n" + share)
+        wait_done("pshB")                           # a fresh row of the same commit, in the same dir
+        cq("submit", "-", inp="name: pshblk\nreview: {skip: dev}\ntests: {s: {kind: shell, cmd: 'sleep 15', alone: true}}\n")
+        for _ in range(60):
+            if plan("pshblk")["tests"][0]["status"] == "running":
+                break
+            time.sleep(0.5)
+        cq("rerun", "pshA", "x")                    # waits behind the alone test, on pshA's deleted row
+        share_sha = sh("git rev-parse share", cwd=toy).strip()
+        r = json.loads(cq("--json", "clean", "builds", "--dry-run"))
+        check(all("toy-" + share_sha[:12] not in i["path"] for i in r["items"]),
+              "a build dir a queued test (of another plan's row) needs is not cleanable")
+        wait_done("pshA")
         ram_td = os.path.join(work, "clusters-ram", str(os.getuid()), "td")
         left = [e for e in (os.listdir(ram_td) if os.path.isdir(ram_td) else []) if "pconc" in e]
         check(not left and not os.path.exists(os.path.join(tconc["slow"]["attempts"][-1]["dir"], "cwd")),
