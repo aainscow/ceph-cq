@@ -59,6 +59,7 @@ def make_toy(d):
     files = {
         "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
                           "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)\nadd_executable(fake_gtest fake.c)\n"
+                          "add_custom_target(slowdown ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/SLOW || sleep 12\")\n"
                           "enable_testing()\nadd_test(NAME t_ok COMMAND true)\n"
                           "add_test(NAME t_bug COMMAND sh -c \"test -f ${CMAKE_SOURCE_DIR}/FIXED\")\n",
         "fake.c": r'''#include <stdio.h>
@@ -94,6 +95,9 @@ int main(int c, char **v) {
     with open(f"{d}/qa/standalone/misc/newtest.sh", "w") as fh:
         fh.write('#!/bin/bash\nTEST_catches() { test -f $CEPH_ROOT/FIXED || return 1; }\nTEST_catches\n')
     sh("git add -A && git -c user.name=t -c user.email=t@t commit -qm fix && git branch fix", cwd=d)
+    # a branch whose build is slow (for a rebuild while it builds)
+    sh("git checkout -q -b slow base && touch SLOW && git add SLOW && git -c user.name=t -c user.email=t@t commit -qm slow "
+       "&& git checkout -q main", cwd=d)
 
 
 def main():
@@ -264,9 +268,42 @@ tests:
         t = wait_done("pconc")
         check(t["slow"]["status"] == "passed" and t["fast"]["status"] == "passed",
               "standalone scripts running at once on one build keep their own td dirs")
+        tconc = t
+        print("holds cover later attempts; rebuild during a build")
+        cq("submit", "-", inp="""
+name: phold
+review: {skip: dev}
+tests:
+  x: {kind: shell, cmd: 'echo evidence'}
+""")
+        wait_done("phold")
+        cq("hold", "phold", "--for", "1d", "--why", "dev: keep")
+        cq("rerun", "phold", "x")
+        t = wait_done("phold")
+        cq("clean", "logs", "--plan", "phold")
+        dirs = [a["dir"] for a in t["x"]["attempts"]]
+        check(len(dirs) == 2 and all(os.path.isdir(d) for d in dirs),
+              "a hold on a plan keeps the logs of attempts queued after it")
+        fix_sha = sh("git rev-parse fix", cwd=toy).strip()
+        cq("submit", "-", inp="""
+name: prb
+review: {skip: dev}
+builds: {t: {tree: toy, ref: slow}}
+tests:
+  bug: {kind: ctest, build: t, regex: t_bug}
+""")
+        for _ in range(60):
+            if [b for b in plan("prb")["builds"] if b["name"] == "t"][0]["status"] == "building":
+                break
+            time.sleep(0.5)
+        cq("rebuild", "prb", "t", "--ref", "fix")
+        t = wait_done("prb")
+        a = t["bug"]["attempts"][-1]
+        check(t["bug"]["status"] == "passed" and (a.get("sha") or "").startswith(fix_sha[:11]),
+              f"a rebuild during a build: tests run on the new ref, not the old build ({t['bug']['status']}, {a.get('sha')})")
         ram_td = os.path.join(work, "clusters-ram", str(os.getuid()), "td")
         left = [e for e in (os.listdir(ram_td) if os.path.isdir(ram_td) else []) if "pconc" in e]
-        check(not left and not os.path.exists(os.path.join(t["slow"]["attempts"][-1]["dir"], "cwd")),
+        check(not left and not os.path.exists(os.path.join(tconc["slow"]["attempts"][-1]["dir"], "cwd")),
               f"an attempt removes its own RAM td and run dir {left}")
         out = subprocess.run([*CQ, "--name", NAME, "locked", "--", "echo", "alone-ok"], capture_output=True, text=True,
                              env=ENV, timeout=120)
