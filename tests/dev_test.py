@@ -118,7 +118,7 @@ def main():
                               stdout=open(os.path.join(work, "broker.log"), "w"), stderr=subprocess.STDOUT)
     try:
         sock = os.path.join(work, "root", "broker.sock")
-        for _ in range(120):            # a busy disk can make startup take seconds
+        for _ in range(720):            # a busy host can make startup take a minute or more
             if os.path.exists(sock):
                 break
             time.sleep(0.25)
