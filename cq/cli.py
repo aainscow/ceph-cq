@@ -24,6 +24,9 @@ def call(site, op, **kw):
     except OSError as e:
         die(f"cannot reach cq-broker at {site.socket}: {e}. Is it running? (cq setup; systemctl status cq-broker)")
     kw["op"] = op
+    if kw.get("name") and op != "hello" and not getattr(call, "named", False):
+        call.named = True                         # once per command: a stale or placeholder name gets noticed
+        print(f"cq: as {kw['name']!r}", file=sys.stderr)
     s.sendall((json.dumps(kw) + "\n").encode())
     data = b""
     while not data.endswith(b"\n"):
@@ -78,12 +81,15 @@ def cmd_hello(site, a):
           f"Why the name matters: it is for a HUMAN. The user runs many chats at once and watches cq top. Your name "
           f"is how they tell which of their chats a plan, a message or a feature request came from, and which chat to "
           f"go to when something needs them. A name they don't recognise makes your work anonymous to them.\n"
-          f"- So use your chat's title exactly as the user sees it in their Claude app (in Claude Code: the "
-          f"/rename name), e.g. \"KERNEL\" or \"batch10 backports\". Not your working directory, project, host, "
-          f"or a handle you made up.\n"
-          f"- If you are not certain what the user calls this chat, ask them, then fix it: "
-          f"cq hello --name \"<the title>\" --was \"{c['name']}\"\n"
-          f"- If the user renames your chat, do the same.\n")
+          f"- YOUR NAME IS YOUR CHAT'S TITLE, used verbatim, e.g. \"KERNEL\" or \"batch10 backports\". Not your "
+          f"working directory, project, host, or a handle you made up.\n"
+          f"- Where to find it, in Claude Code: when the user names the chat (/rename), a system line appears in your "
+          f"conversation: The user named this session \"<title>\". The quoted text is your name.\n"
+          f"- If you have no such line, the chat has no title yet. Stop and ask the user to name it (/rename <title>). "
+          f"Ask it as its own short question, not at the end of a report where it gets missed. Don't make a name up: "
+          f"cq refuses to run plans under a placeholder name.\n"
+          f"- Then, and whenever a later \"The user named this session\" line appears, before anything else: "
+          f"cq hello --name \"<the title>\" --was \"{c['name']}\"\n")
     v = r.get("version") or {}
     print(f"cq {v.get('short', '?')} ({time.strftime('%Y-%m-%d', time.gmtime(v.get('time', 0)))}). Mode: {r['mode']}. Trees: " + ", ".join(f"{k} ({v['toolchain']}{', external' if v['external'] else ''})"
                                                    for k, v in r["site"]["trees"].items()))

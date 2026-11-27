@@ -123,6 +123,14 @@ def main():
         r = subprocess.run([*CQ, "hello", "--name", "host-12"], capture_output=True, text=True, env=ENV)
         check(r.returncode != 0 and "automatic" in r.stderr, "an automatic-looking name is refused")
         check("You are 'cq dev test'" in cq("hello", "--name", NAME), "hello registers the name")
+        ph = "build-1ae3 (title not yet given)"
+        subprocess.run([*CQ, "hello", "--name", ph], capture_output=True, text=True, env=ENV)
+        r = subprocess.run([*CQ, "--name", ph, "submit", "-"], input="name: pph\nreview: {skip: dev}\ntests: "
+                           "{x: {kind: shell, cmd: 'true'}}\n", capture_output=True, text=True, env=ENV)
+        check(r.returncode != 0 and "placeholder" in r.stderr and "/rename" in r.stderr,
+              "submit is refused under a placeholder name")
+        r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=ENV)
+        check(f"cq: as '{NAME}'" in r.stderr.splitlines()[0], "every command says on stderr which name it runs as")
         d = os.path.join(work, "kport")
         os.makedirs(d, exist_ok=True)
         r = subprocess.run([*CQ, "hello", "--name", "kport"], capture_output=True, text=True, env=ENV, cwd=d)

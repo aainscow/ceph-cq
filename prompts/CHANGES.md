@@ -62,3 +62,11 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
   result was recorded for the new ref.
 - Rebuilt build dirs no longer stay "deleted" while on disk, which had made them invisible to `cq clean builds`.
 - `cq cancel <plan> --test <t>` cancels every queued or running attempt of that test.
+
+## 2026-11-27 11:20 primer, hello: your name is your chat's title, and where to find it
+- In Claude Code, the title is the quoted text in the system line `The user named this session "<title>"`. Use it
+  verbatim.
+- No such line means the chat has no title yet: ask the user (as its own question) to `/rename` it.
+- `cq submit` now refuses a placeholder name ("title not yet given", "untitled", a handle like build-1ae3).
+- Every cq command prints the name it runs as on stderr (`cq: as '<name>'`). If that isn't your chat's title, fix
+  it with `cq hello --name "<title>" --was "<old>"`.

@@ -30,6 +30,8 @@ from .db import DB, jdump, jload
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXECUTOR = os.path.join(HERE, "executor.py")
 AUTO_NAME = re.compile(r"^(host|session|chat|claude)?[-_ ]?\d+$|^[0-9a-f]{8}-[0-9a-f-]{27}$|^\s*$", re.I)
+# a name a chat gave itself while it had no title (the human can't tell which chat that is)
+PLACEHOLDER = re.compile(r"not yet given|untitled|no title|placeholder|^[a-z]+-[0-9a-f]{4,8}$", re.I)
 DONE = ("passed", "failed", "error", "timeout", "cancelled", "blocked", "flaky", "skipped", "known-fail")
 
 
@@ -305,6 +307,11 @@ class Broker:
 
     def op_submit(self, uid, req):
         c = self.client(uid, req.get("name"))
+        if PLACEHOLDER.search(c["name"]):
+            raise ValueError(f"{c['name']!r} is a placeholder, not your chat's title, and the human can't tell which "
+                             "chat this plan is from. Ask the user, as its own short question, to name this chat "
+                             "(in Claude Code: /rename <title>; a line 'The user named this session \"<title>\"' then "
+                             f"appears), then: cq hello --name \"<title>\" --was \"{c['name']}\", and submit again.")
         spec = req["spec"]
         old = self.db.one("SELECT * FROM plans WHERE client_id=? AND name=?", c["id"], (spec or {}).get("name"))
         carried = {}
