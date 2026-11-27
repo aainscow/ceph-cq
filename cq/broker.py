@@ -891,6 +891,8 @@ class Broker:
                 b = self.db.one("SELECT status, name FROM builds WHERE id=?", a["build_id"])
                 if b and b["status"] != "ready":
                     why = f"build {b['name']} {b['status']}"
+                    if b["status"] == "pending" and (a["summary"] or "").startswith("waiting:"):
+                        why = a["summary"][9:]
             if not why and a["stage"] and a["n"] == 1:
                 earlier = self.db.one("SELECT count(*) n FROM tests WHERE plan_id=? AND stage<? AND base_of IS NULL AND "
                                       "status IN ('queued','running','pending')", a["plan_id"], a["stage"])["n"]
@@ -1389,7 +1391,16 @@ class Broker:
         if b["status"] != "ready":
             if b["status"] == "pending" and builds_running < self.site["max_builds"] and \
                     ("b", b["id"]) not in self.running:          # a superseded build still stopping
-                if self.start_build(b):
+                started = self.start_build(b)
+                if started == "floor":
+                    free = shutil.disk_usage(self.site.disk_path).free / 2**30
+                    self.set_waiting(a, f"the disk is below the floor ({free:.0f} GB free, floor "
+                                        f"{self.site['min_free_gb']} GB): build {b['name']} starts when cq has cleaned "
+                                        f"what no test needs, or someone frees space")
+                    return
+                if a["summary"] and a["summary"].startswith("waiting:"):
+                    self.db.x("UPDATE attempts SET summary=NULL WHERE id=?", a["id"])
+                if started:
                     builds_running += 1
                     per_uid[b["uid"]] = per_uid.get(b["uid"], 0) + 1
             return
@@ -1597,6 +1608,9 @@ class Broker:
             path = tree["external_build"]
             top = None
         else:
+            # a build takes GBs: below the floor (after auto_clean has done what it can) it waits
+            if shutil.disk_usage(self.site.disk_path).free < self.site["min_free_gb"] * 2**30:
+                return "floor"
             base = self.site.shared_builds_dir() if b["shared"] else self.site.builds_dir(b["uid"])
             top = os.path.join(base, f"{b['tree']}-{b['sha'][:12]}-{b['flavour']}")
             path = os.path.join(top, "src", "build")
