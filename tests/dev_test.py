@@ -474,6 +474,36 @@ tests:
               "a restart (deploy) with changed guides messages the chats that read them")
         broker2.terminate()
         broker2.wait(30)
+        print("no build starts below the disk floor")
+        site_yaml = os.path.join(work, "site.yaml")
+        with open(site_yaml) as f:
+            conf = f.read()
+        with open(site_yaml, "w") as f:
+            f.write(conf.replace("min_free_gb: 1\n", "min_free_gb: 1000000\n"))
+        sh("git checkout -q -b floor fix && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m floor && "
+           "git checkout -q main", cwd=toy)
+        broker3 = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
+                                   stdout=open(os.path.join(work, "broker3.log"), "w"), stderr=subprocess.STDOUT)
+        try:
+            for _ in range(120):
+                if subprocess.run([*CQ, "--name", "cq dev test 2", "chats"], capture_output=True, env=ENV).returncode == 0:
+                    break
+                time.sleep(0.25)
+            subprocess.run([*CQ, "--name", "cq dev test 2", "submit", "-"], capture_output=True, text=True, env=ENV,
+                           input="name: pfloor\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: floor}}\n"
+                                 "tests: {x: {kind: shell, build: b, cmd: 'true'}}\n")
+            time.sleep(8)
+            p = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "show", "pfloor"],
+                                          capture_output=True, text=True, env=ENV).stdout)["plan"]
+            top = subprocess.run([*CQ, "--name", "cq dev test 2", "top", "--once"], capture_output=True, text=True,
+                                 env=ENV).stdout
+            row = [l for l in top.splitlines() if "pfloor/x" in l and " shell " in l]     # the queue row, not events
+            st = p["tests"][0]["status"]
+            check(st == "queued" and row and "floor" in row[0],
+                  f"below the disk floor a new build waits, and the queue says why (test {st}, {row})")
+        finally:
+            broker3.terminate()
+            broker3.wait(30)
         wt = sh(f"git -C {toy} worktree list")
         check(wt.count("\n") == 1, "builds never register worktrees in the source repo")
     finally:
