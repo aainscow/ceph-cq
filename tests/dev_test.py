@@ -325,6 +325,10 @@ tests:
                 break
             time.sleep(0.5)
         cq("rerun", "pshA", "x")                    # waits behind the alone test, on pshA's deleted row
+        top = subprocess.run([*CQ, "--name", NAME, "top", "--once"], capture_output=True, text=True, env=ENV).stdout
+        row = [l for l in top.splitlines() if "pshA/x" in l]
+        check(row and "alone test" in row[0] and "pshblk/s" in row[0],
+              f"the queue says a test waits for the alone test that has the host {row}")
         share_sha = sh("git rev-parse share", cwd=toy).strip()
         r = json.loads(cq("--json", "clean", "builds", "--dry-run"))
         check(all("toy-" + share_sha[:12] not in i["path"] for i in r["items"]),
