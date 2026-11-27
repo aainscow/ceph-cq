@@ -867,11 +867,26 @@ class Broker:
             per_uid[r["uid"]] = per_uid.get(r["uid"], 0) + 1
         queued.sort(key=lambda a: (a["pstate"] in ("review", "peer-review"),
                                    per_uid.get(a["uid"], 0) / self.shares(a["uid"]), a["tprio"], a["queued"]))
+        # an alone test gates everything: one that runs has the host; one that waits (first in dispatch order with
+        # anything running) holds back every entry after it, builds included (see dispatch)
+        alone_now = next((self.holder_name(k) for k, r in self.running.items() if r.get("alone") and k[0] == "a"), None)
+        blocker, behind = None, set()
+        if not alone_now and self.running:
+            for a in sorted((a for a in queued if a["pstate"] not in ("review", "peer-review")),
+                            key=lambda a: (per_uid.get(a["uid"], 0) / self.shares(a["uid"]), a["tprio"], a["queued"])):
+                if blocker:
+                    behind.add(a["id"])
+                elif a["alone"]:
+                    blocker = f"{a['pname']}/{a['tname']}"
         queue = []
         for a in queued:
             why = ""
             if a["pstate"] in ("review", "peer-review"):
                 why = "plan waits for review answers" if a["pstate"] == "review" else "plan waits for its peer reviewer"
+            elif alone_now:
+                why = f"the alone test {alone_now} has the host; nothing starts, builds included, until it ends"
+            elif a["id"] in behind:
+                why = f"behind the alone test {blocker}, which waits for the host to empty; nothing jumps it"
             elif a["build_id"]:
                 b = self.db.one("SELECT status, name FROM builds WHERE id=?", a["build_id"])
                 if b and b["status"] != "ready":
