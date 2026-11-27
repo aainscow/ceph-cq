@@ -1930,9 +1930,10 @@ class Broker:
                 continue        # never delete an external tree
             if tree.get("kernel"):
                 continue        # a registered rig kernel (/kport/kernels/<id>): the rig manages those
-            # a path shared by several build rows: every one of them must be free
-            others = self.db.q("SELECT * FROM builds WHERE path=? AND (deleted=0 OR status='building') AND id!=?",
-                               b["path"], b["id"])
+            # a path shared by several build rows: every one of them must be free, deleted rows too (a queued test
+            # on a deleted row would reuse this dir, or rebuild it here), and rows of the same commit that may reuse it
+            others = self.db.q("SELECT * FROM builds WHERE id!=? AND (path=? OR (tree=? AND sha=? AND flavour=? AND "
+                               "(uid=? OR shared=1)))", b["id"], b["path"], b["tree"], b["sha"], b["flavour"], b["uid"])
             if any(o["hold_until"] > now() or self.build_refs(o["id"]) for o in others):
                 continue
             top = os.path.dirname(os.path.dirname(b["path"].rstrip("/")))   # .../<tree>-<sha>-<flavour>
