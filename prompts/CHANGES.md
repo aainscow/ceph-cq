@@ -70,3 +70,10 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
 - `cq submit` now refuses a placeholder name ("title not yet given", "untitled", a handle like build-1ae3).
 - Every cq command prints the name it runs as on stderr (`cq: as '<name>'`). If that isn't your chat's title, fix
   it with `cq hello --name "<title>" --was "<old>"`.
+
+## 2026-11-27 17:40 primer: why the queue waits
+- **An `alone` test gates everything.** While it runs, nothing starts, builds included. While it waits for the
+  host to empty, nothing behind it starts. The queue now names it: "the alone test X has the host" or "behind
+  the alone test X". Use `alone: true` only when timing really needs the host to itself.
+- **Builds wait below the disk floor.** When the disk is under its floor, a new build waits, and its tests say
+  "the disk is below the floor". Clean your logs (`cq clean logs --plan <plan>`) once you've read them.
