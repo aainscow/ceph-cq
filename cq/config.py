@@ -18,6 +18,7 @@ DEFAULTS = {
     "max_build_jobs": 32,             # ninja -j for a build
     "min_free_gb": 15,                # automatic cleanup below this
     "floor_keep_failed_h": 24,        # ...which never takes failure logs this young, nor any log of an active plan
+    "floor_grace_h": 1,               # ...nor any log of a plan in the first hour after it ends
     "disk_path": None,                # filesystem to watch; default: root
     "hold_max_days": 14,              # longest log/build hold
     "port_base": 20000,               # per-attempt port blocks: [port_base, port_base + port_blocks*port_block)

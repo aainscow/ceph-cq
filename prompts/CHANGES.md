@@ -52,3 +52,13 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
   or for the host's vstart cluster limit.
 - Below the disk floor, cq's automatic cleanup no longer deletes failure logs younger than 24 h, nor any log of a
   plan still active. A `cq hold` still protects logs for longer.
+
+## 2026-11-27 11:00 primer: holds, cleanup and rebuild fixes
+- A hold on a plan or test now covers attempts queued after it (re-runs). Before, only attempts that existed when
+  you held it were kept. `cq release` is now an event.
+- Below the disk floor, cq's cleanup now leaves every log of a plan alone for an hour after the plan ends, passes
+  included. A cleanup event now shows in the owner's `cq events`.
+- `cq rebuild` while a build is running now stops it, and the tests run only on the new ref. Before, the old build's
+  result was recorded for the new ref.
+- Rebuilt build dirs no longer stay "deleted" while on disk, which had made them invisible to `cq clean builds`.
+- `cq cancel <plan> --test <t>` cancels every queued or running attempt of that test.

@@ -675,7 +675,7 @@ def main(argv=None):
     x.add_argument("build")
     x.add_argument("--ref")
     x.add_argument("--no-rerun", action="store_true")
-    x = p("cancel", cmd_cancel, "cancel a plan, or one test")
+    x = p("cancel", cmd_cancel, "cancel a plan, or one test (--test: every queued or running attempt of it)")
     x.add_argument("plan")
     x.add_argument("--test")
     for nm, fn, h in (("logs", cmd_logs, "an attempt's files, and where it failed"),):

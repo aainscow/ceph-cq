@@ -660,6 +660,14 @@ class Broker:
         if not b:
             raise ValueError(f"no build {req.get('build')!r} in {p['name']}")
         sha = planmod.resolve(self.site, b["tree"], req.get("ref") or b["ref"])
+        r = self.running.get(("b", b["id"]))
+        if r:
+            # a build of the old ref is still running: stop it, and never let its result stand for the new ref
+            r["superseded"] = True
+            if r.get("unit"):
+                subprocess.run(["systemctl", "stop", "--no-block", r["unit"] + ".service"], capture_output=True)
+            if r.get("proc") is not None:
+                terminate(r["proc"])
         self.db.x("UPDATE builds SET sha=?, ref=?, status='pending', path=NULL, summary=NULL WHERE id=?",
                   sha, req.get("ref") or b["ref"], b["id"])
         n = 0
@@ -717,12 +725,27 @@ class Broker:
             if req.get("attempt"):
                 args.append(int(req["attempt"]))
             self.db.x(sql, *args)
+            if not req.get("attempt"):
+                hs = [h for h in self.plan_holds(p["id"]) if h["until"] > now()]
+                hs.append({"target": req.get("target"), "until": until, "by": c["name"], "why": why})
+                self.db.x("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", f"holds:{p['id']}", jdump(hs))
         self.db.event("hold", f"{c['name']} holds {req.get('what', 'logs')} {p['name']}/{req.get('target') or '*'} "
                       f"until {time.strftime('%Y-%m-%d %H:%M', time.gmtime(until))} UTC: {why}", uid=uid, plan_id=p["id"])
         return {"until": until}
 
+    def plan_holds(self, pid):
+        return jload((self.db.one("SELECT v FROM kv WHERE k=?", f"holds:{pid}") or {}).get("v"), []) or []
+
+    def held_until(self, pid, tname):
+        """The latest plan or test hold that covers a test of a plan (0 if none)."""
+        return max([h["until"] for h in self.plan_holds(pid)
+                    if not h.get("target") or tname == h["target"] or tname.startswith(h["target"] + "/")] or [0])
+
     def op_release(self, uid, req):
+        c = self.client(uid, req.get("name"))
         _, p = self.plan_for(uid, req)
+        self.db.x("DELETE FROM kv WHERE k=?", f"holds:{p['id']}")
+        self.db.event("hold", f"{c['name']} released the holds on {p['name']}", uid=uid, plan_id=p["id"])
         self.db.x("UPDATE attempts SET hold_until=0 WHERE test_id IN (SELECT id FROM tests WHERE plan_id=?)", p["id"])
         self.db.x("UPDATE builds SET hold_until=0 WHERE plan_id=?", p["id"])
         return {}
@@ -1030,8 +1053,8 @@ class Broker:
     def queue_attempt(self, t, build_id):
         n = (self.db.one("SELECT max(n) m FROM attempts WHERE test_id=?", t["id"])["m"] or 0) + 1
         uid = self.db.one("SELECT uid FROM plans WHERE id=?", t["plan_id"])["uid"]
-        aid = self.db.x("INSERT INTO attempts(test_id, n, uid, build_id, status, queued) VALUES (?,?,?,?,?,?)",
-                        t["id"], n, uid, build_id, "queued", now())
+        aid = self.db.x("INSERT INTO attempts(test_id, n, uid, build_id, status, queued, hold_until) VALUES "
+                        "(?,?,?,?,?,?,?)", t["id"], n, uid, build_id, "queued", now(), self.held_until(t["plan_id"], t["name"]))
         self.db.x("UPDATE tests SET status='queued' WHERE id=?", t["id"])
         self.db.x("UPDATE plans SET state='active' WHERE id=?", t["plan_id"])
         return {"test": t["name"], "attempt": n}
@@ -1342,7 +1365,8 @@ class Broker:
         if b["status"] == "pending" and self.ready_external(b):
             b = self.db.one("SELECT * FROM builds WHERE id=?", a["build_id"])
         if b["status"] != "ready":
-            if b["status"] == "pending" and builds_running < self.site["max_builds"]:
+            if b["status"] == "pending" and builds_running < self.site["max_builds"] and \
+                    ("b", b["id"]) not in self.running:          # a superseded build still stopping
                 if self.start_build(b):
                     builds_running += 1
                     per_uid[b["uid"]] = per_uid.get(b["uid"], 0) + 1
@@ -1542,7 +1566,7 @@ class Broker:
                            b["uid"], b["id"])
         if same and (os.path.exists(same["path"]) or (tree.get("kernel") and os.path.isdir(
                 os.path.join((self.site.get("kvm") or {}).get("kernels", "/kport/kernels"), same["path"])))):
-            self.db.x("UPDATE builds SET status='ready', path=?, summary=?, built=? WHERE id=?", same["path"],
+            self.db.x("UPDATE builds SET status='ready', path=?, summary=?, built=?, deleted=0 WHERE id=?", same["path"],
                       f"reused {same['path']}", now(), b["id"])
             return False
         if tree.get("kernel"):
@@ -1572,7 +1596,7 @@ class Broker:
         with open(sp, "w") as f:
             json.dump(step, f)
         self.chown(sp, b["uid"])
-        self.db.x("UPDATE builds SET status='building', path=? WHERE id=?", path, b["id"])
+        self.db.x("UPDATE builds SET status='building', path=?, deleted=0 WHERE id=?", path, b["id"])
         self.spawn(b["uid"], sp, ("b", b["id"]), "build", None, [], shared=bool(b["shared"]))
         self.db.event("build", f"building {b['name']} ({b['tree']} {b['sha'][:11]})", uid=b["uid"], plan_id=b["plan_id"])
         return True
@@ -1714,7 +1738,7 @@ class Broker:
             if key[0] == "a":
                 self.attribute_cores(r, res)
             if key[0] == "b":
-                self.finish_build(key[1], res)
+                self.finish_build(key[1], res, r)
             else:
                 self.finish_attempt(key[1], res)
 
@@ -1769,8 +1793,15 @@ class Broker:
         except (OSError, subprocess.TimeoutExpired):
             pass
 
-    def finish_build(self, bid, res):
+    def finish_build(self, bid, res, r=None):
         b = self.db.one("SELECT * FROM builds WHERE id=?", bid)
+        built = (read_json(os.path.join(r["dir"], "step.json")) or {}).get("sha") if r and r.get("dir") else None
+        if (r and r.get("superseded")) or (built and built != b["sha"]):
+            # `cq rebuild` moved the row to another ref while this build ran: its result is not the row's
+            self.db.x("UPDATE builds SET status='pending', path=NULL, summary=NULL WHERE id=?", bid)
+            self.db.event("build", f"build {b['name']}: the build of {(built or '?')[:11]} was superseded by a rebuild "
+                          f"to {b['sha'][:11]}; building that next", uid=b["uid"], plan_id=b["plan_id"])
+            return
         ok = res["status"] == "passed"
         path = res.get("path") or b["path"]
         self.db.x("UPDATE builds SET status=?, path=?, built=?, summary=? WHERE id=?",
@@ -1893,19 +1924,20 @@ class Broker:
             if tree.get("kernel"):
                 continue        # a registered rig kernel (/kport/kernels/<id>): the rig manages those
             # a path shared by several build rows: every one of them must be free
-            others = self.db.q("SELECT * FROM builds WHERE path=? AND deleted=0 AND id!=?", b["path"], b["id"])
+            others = self.db.q("SELECT * FROM builds WHERE path=? AND (deleted=0 OR status='building') AND id!=?",
+                               b["path"], b["id"])
             if any(o["hold_until"] > now() or self.build_refs(o["id"]) for o in others):
                 continue
             top = os.path.dirname(os.path.dirname(b["path"].rstrip("/")))   # .../<tree>-<sha>-<flavour>
             if top in seen:
                 continue
             seen.add(top)
-            out.append({"kind": "build", "id": b["id"], "path": top, "owner": f"{b['cname']}", "tree": b["tree"],
+            out.append({"kind": "build", "id": b["id"], "path": top, "owner": f"{b['cname']}", "uid": b["uid"], "plan_id": b["plan_id"], "tree": b["tree"],
                         "sha": b["sha"], "repo": self.mirror_path(b)})
         return out
 
     def cleanable_logs(self, req):
-        sql = ("SELECT a.*, t.name tname, c.name cname, c.user cuser FROM attempts a JOIN tests t ON a.test_id=t.id "
+        sql = ("SELECT a.*, t.name tname, t.plan_id tplan, c.name cname, c.user cuser FROM attempts a JOIN tests t ON a.test_id=t.id "
                "JOIN plans p ON t.plan_id=p.id JOIN clients c ON p.client_id=c.id WHERE a.logs_deleted=0 AND "
                "a.dir IS NOT NULL AND a.status NOT IN ('queued','running','starting') AND a.hold_until<?")
         args = [now()]
@@ -1924,9 +1956,12 @@ class Broker:
         rows = self.db.q(sql + " ORDER BY a.ended", *args)
         out = []
         for a in rows:
+            if self.held_until(a["tplan"], a["tname"]) > now():
+                continue
             if req.get("bigger_than_mb") and du(a["dir"]) < float(req["bigger_than_mb"]) * 2**20:
                 continue
-            out.append({"kind": "logs", "id": a["id"], "path": a["dir"], "owner": f"{a['cuser']}/{a['cname']}"})
+            out.append({"kind": "logs", "id": a["id"], "path": a["dir"], "owner": f"{a['cuser']}/{a['cname']}",
+                        "uid": a["uid"], "plan_id": a["tplan"], "ended": a["ended"]})
         return out
 
     def delete_item(self, it, by):
@@ -1936,12 +1971,14 @@ class Broker:
                 subprocess.run(["git", "-c", "safe.directory=*", "-C", it["repo"], "worktree", "remove", "--force",
                                 src], capture_output=True)
             shutil.rmtree(it["path"], ignore_errors=True)
-            self.db.x("UPDATE builds SET deleted=1, status='pending' WHERE path LIKE ?", it["path"] + "/%")
+            self.db.x("UPDATE builds SET deleted=1, status='pending' WHERE path LIKE ? AND status!='building'",
+                      it["path"] + "/%")
         else:
             # keep the small, useful part: the result and the failure excerpt stay in the database
             shutil.rmtree(it["path"], ignore_errors=True)
             self.db.x("UPDATE attempts SET logs_deleted=1 WHERE id=?", it["id"])
-        self.db.event("clean", f"{by} deleted {it['kind']} of {it['owner']}: {it['path']}")
+        self.db.event("clean", f"{by} deleted {it['kind']} of {it['owner']}: {it['path']}", uid=it.get("uid"),
+                      plan_id=it.get("plan_id"))
 
     def auto_clean(self):
         floor = self.site["min_free_gb"] * 2**30
@@ -1953,6 +1990,12 @@ class Broker:
         active = {r["id"] for r in self.db.q("SELECT id FROM attempts a WHERE a.test_id IN (SELECT t.id FROM tests t "
                                               "JOIN plans p ON t.plan_id=p.id WHERE p.state NOT IN ('done','cancelled'))")}
         old_enough = {it["id"] for it in self.cleanable_logs({"older_than_h": keep_h})}
+        # and nothing of a plan in its first hour after it ends: its chat wakes on plan-done and reads the logs then
+        grace = float(self.site.get("floor_grace_h", 1))
+        recent = {r["id"] for r in self.db.q(
+            "SELECT a.id FROM attempts a JOIN tests t ON a.test_id=t.id WHERE t.plan_id IN (SELECT t2.plan_id FROM "
+            "attempts a2 JOIN tests t2 ON a2.test_id=t2.id GROUP BY t2.plan_id HAVING max(a2.ended)>?)", now() - grace * 3600)}
+        active |= recent
         order = self.cleanable_builds() + \
             [it for it in self.cleanable_logs({"status": "passed"}) if it["id"] not in active] + \
             [it for it in self.cleanable_logs({}) if it["id"] not in active and it["id"] in old_enough]
