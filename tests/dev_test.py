@@ -60,8 +60,14 @@ def make_toy(d):
         "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
                           "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)\nadd_executable(fake_gtest fake.c)\n"
                           "add_custom_target(slowdown ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/SLOW || sleep 12\")\n"
+                          "add_custom_target(gitver ALL COMMAND sh ${CMAKE_SOURCE_DIR}/gitver.sh ${CMAKE_SOURCE_DIR})\n"
                           "enable_testing()\nadd_test(NAME t_ok COMMAND true)\n"
                           "add_test(NAME t_bug COMMAND sh -c \"test -f ${CMAKE_SOURCE_DIR}/FIXED\")\n",
+        # what an old ceph GetGitRevisionDescription (before 9023446167a) takes as a detached checkout's commit:
+        # HEAD of the git dir, or of its commondir in a worktree
+        "gitver.sh": 'g=$1/.git\nif [ -f "$g" ]; then g=$(sed -n "s/^gitdir: //p" "$g"); fi\n'
+                     'if [ -f "$g/commondir" ]; then c=$(cat "$g/commondir"); case $c in /*) g=$c;; *) g=$g/$c;; esac; fi\n'
+                     'head -1 "$g/HEAD" > gitver.txt\n',
         "fake.c": r'''#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -268,6 +274,9 @@ tests:
         check(os.path.exists(os.path.join(d, "td-logs.tgz")) and not os.path.exists(os.path.join(bdir, "td", "leaves")),
               "a failed standalone keeps its td logs and leaves no td dir behind")
         check(t["nob"]["status"] == "passed", "a shell test needs no build")
+        bsha = [b for b in plan("pmisc")["builds"] if b["name"] == "b"][0]["sha"]
+        gv = open(os.path.join(bdir, "gitver.txt")).read().strip() if os.path.exists(os.path.join(bdir, "gitver.txt")) else None
+        check(gv == bsha, f"an old ceph tree's version module finds the build's commit in the checkout ({gv})")
         cq("submit", "-", inp="""
 name: pconc
 review: {skip: dev}
