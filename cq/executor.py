@@ -106,12 +106,24 @@ def do_build(st):
         err = ensure_mirror(st, mirror, tree["repo"])
         if err:
             return {"status": "error", "summary": err, "failure": st.tail()}
-        # a worktree directory deleted by hand (or by another user's cleanup) stays registered until pruned
+        # worktrees of older cq versions, deleted by hand, stay registered until pruned
         st.run(["git", "-c", "safe.directory=*", "-C", mirror, "worktree", "prune"], cwd=top)
-        rc, _ = st.run(["git", "-c", "safe.directory=*", "-C", mirror, "worktree", "add", "--detach", src,
-                        s["sha"]], cwd=top)
+        # a clone of its own, not a worktree: ceph's version module before 9023446167a (older branches') reads a
+        # detached worktree's commit from the shared repo's HEAD, and cq's mirror's HEAD names no build's commit.
+        # --shared borrows the mirror's objects (alternates), so it costs no copy either.
+        rc, _ = st.run(["git", "-c", "safe.directory=*", "clone", "-q", "--shared", "--no-checkout", mirror, src],
+                       cwd=top)
+        if not rc:
+            rc, _ = st.run(["git", "-c", "advice.detachedHead=false", "checkout", "-q", "--detach", s["sha"]], cwd=src)
         if rc:
-            return {"status": "error", "summary": "git worktree add failed", "failure": st.tail()}
+            return {"status": "error", "summary": "git checkout of the build's commit failed", "failure": st.tail()}
+        # submodules: the superproject's alternates (the mirror's, so the source's) + /../modules/<name>
+        mirror_alt = os.path.join(mirror, "objects", "info", "alternates")
+        if os.path.exists(mirror_alt):
+            with open(os.path.join(src, ".git", "objects", "info", "alternates"), "a") as f:
+                f.write(open(mirror_alt).read())
+        for k, v in (("submodule.alternateLocation", "superproject"), ("submodule.alternateErrorStrategy", "info")):
+            subprocess.run(["git", "-C", src, "config", k, v], capture_output=True)
         if tree.get("submodules", True) and os.path.exists(os.path.join(src, ".gitmodules")):
             rc, _ = st.run(["git", "submodule", "update", "--init", "--recursive", "--jobs", "8"], cwd=src)
             if rc:
