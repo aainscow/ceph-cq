@@ -694,6 +694,14 @@ class Broker:
             self.cancel_attempt(r["id"])
         if not req.get("test"):
             self.db.x("UPDATE plans SET state='cancelled' WHERE id=?", p["id"])
+        try:
+            c = self.client(uid, req.get("name"))
+            who = f"{c['user']}/{c['name']}"
+        except ValueError:
+            who = f"uid {uid}"
+        what = f"{p['name']}/{req['test']}" if req.get("test") else p["name"]
+        self.db.event("plan", f"{what} cancelled by {who}: {len(rows)} queued or running attempt(s) stopped",
+                      uid=p["uid"], plan_id=p["id"])
         return {"cancelled": len(rows)}
 
     def op_attempt(self, uid, req):
