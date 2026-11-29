@@ -458,6 +458,8 @@ tests:
         cq("cancel", "p3")
         t = wait_done("p3", 30)
         check(t["long"]["status"] == "cancelled", "cancel stops a running test")
+        ev = cq("events")
+        check("p3 cancelled by" in ev, "a cancel is in the events, with who did it")
         out = cq("hello", "--name", "cq dev test 2", "--was", NAME)
         r = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "plans"], capture_output=True,
                                       text=True, env=ENV).stdout)
