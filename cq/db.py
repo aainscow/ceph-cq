@@ -55,7 +55,7 @@ class DB:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript("BEGIN;\n" + SCHEMA + "\nCOMMIT;")   # one sync, not one per statement
         # columns added after the first release
-        for table, col, decl in (("attempts", "unit", "TEXT"), ("builds", "unit", "TEXT"),
+        for table, col, decl in (("attempts", "unit", "TEXT"), ("builds", "unit", "TEXT"), ("builds", "opts", "TEXT"),
                                  ("tests", "stage", "INTEGER DEFAULT 0"), ("tests", "cond", "TEXT"),
                                  ("tests", "hist_from", "INTEGER DEFAULT 1"), ("plans", "review", "TEXT"), ("clients", "role", "TEXT"),
                                  ("clients", "seen", "TEXT"), ("clients", "news_seen", "REAL DEFAULT 0")):

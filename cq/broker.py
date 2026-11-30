@@ -1603,8 +1603,8 @@ class Broker:
             return False
         # reuse a ready build of the same commit: the user's own, or a shared one
         same = self.db.one("SELECT * FROM builds WHERE tree=? AND sha=? AND flavour=? AND status='ready' AND deleted=0 "
-                           "AND path IS NOT NULL AND (uid=? OR shared=1) AND id!=?", b["tree"], b["sha"], b["flavour"],
-                           b["uid"], b["id"])
+                           "AND path IS NOT NULL AND (uid=? OR shared=1) AND id!=? AND coalesce(opts,'')=?",
+                           b["tree"], b["sha"], b["flavour"], b["uid"], b["id"], b.get("opts") or "")
         if same and (os.path.exists(same["path"]) or (tree.get("kernel") and os.path.isdir(
                 os.path.join((self.site.get("kvm") or {}).get("kernels", "/kport/kernels"), same["path"])))):
             self.db.x("UPDATE builds SET status='ready', path=?, summary=?, built=?, deleted=0 WHERE id=?", same["path"],
@@ -1630,7 +1630,8 @@ class Broker:
         cc = self.site.ccache_dir(tree["toolchain"])
         step = {"kind": "build", "tree": b["tree"], "tree_cfg": tree, "sha": b["sha"], "build_path": top,
                 "mirror": self.mirror_path(b),
-                "ccache_dir": cc, "jobs": self.site["max_build_jobs"], "timeout": 4 * 3600}
+                "ccache_dir": cc, "jobs": self.site["max_build_jobs"], "timeout": 4 * 3600,
+                **(json.loads(b["opts"]) if b.get("opts") else {})}
         sp = os.path.join(ldir, "step.json")
         for f in ("step.log", "result.json"):
             try:

@@ -6,6 +6,7 @@ the path of a step.json it wrote into the attempt directory. Nothing here needs 
 result.json: {status: passed|failed|error|timeout, rc, summary, counts: {ran, passed, failed, skipped,
               skip_reasons: [...], failed_names: [...]}, failure: "<excerpt where it failed>"}
 """
+import fnmatch
 import json
 import os
 import re
@@ -255,7 +256,7 @@ def ninja(st, bdir, src, tree, incremental_only=False):
             if rc:
                 return {"status": "timeout" if to else "failed", "summary": "cmake failed",
                         "failure": excerpt_build(st.text())}
-        targets = tree.get("targets") or ["all"]
+        targets = s.get("targets") or tree.get("targets") or ["all"]
         cmd = ["nice", "-n", "5", "ninja", f"-j{s.get('jobs', 8)}", "-k", "0", *targets]
         if tree.get("env_script"):
             rc, to = st.run(f". {tree['env_script']} && " + " ".join(cmd), cwd=bdir, env=env, shell=True)
@@ -266,7 +267,13 @@ def ninja(st, bdir, src, tree, incremental_only=False):
                     f"{', after a clean retry' if attempt == 2 else ''})"}
         if to:
             return {"status": "timeout", "summary": "build timed out", "failure": excerpt_build(st.text())}
-        failed = re.findall(r"^FAILED: (\S+)", st.text(), re.M)
+        failed = sorted(set(re.findall(r"^FAILED: (\S+)", st.text(), re.M)))
+        ok_fail = s.get("accept_failed") or []
+        if failed and ok_fail and all(any(fnmatch.fnmatch(f, pat) for pat in ok_fail) for f in failed):
+            # the plan said these may fail (e.g. a release ref's test binary that doesn't link with this toolchain)
+            return {"status": "passed", "summary": f"built {s['sha'][:11]} except {len(failed)} accepted failed "
+                    f"target(s): {', '.join(failed[:6])}{'...' if len(failed) > 6 else ''}",
+                    "counts": {"failed_names": failed[:50]}}
         if attempt == 1 and not fresh and not incremental_only:
             st.say(f"incremental build failed ({len(failed)} targets); retrying once from a clean build dir")
             shutil.rmtree(bdir, ignore_errors=True)

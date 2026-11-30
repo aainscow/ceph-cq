@@ -77,3 +77,7 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
   the alone test X". Use `alone: true` only when timing really needs the host to itself.
 - **Builds wait below the disk floor.** When the disk is under its floor, a new build waits, and its tests say
   "the disk is below the floor". Clean your logs (`cq clean logs --plan <plan>`) once you've read them.
+
+## 2026-11-30 08:40 primer: a build's own targets
+- `targets: [...]` builds only those ninja targets. `accept_failed: [...]` (globs) makes a build ready when only
+  those targets fail, e.g. a release ref's test binary that doesn't link with this host's toolchain.

@@ -61,6 +61,7 @@ def make_toy(d):
                           "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)\nadd_executable(fake_gtest fake.c)\n"
                           "add_custom_target(slowdown ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/SLOW || sleep 12\")\n"
                           "add_custom_target(gitver ALL COMMAND sh ${CMAKE_SOURCE_DIR}/gitver.sh ${CMAKE_SOURCE_DIR})\n"
+                          "add_custom_target(broken ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/BROKEN\")\n"
                           "enable_testing()\nadd_test(NAME t_ok COMMAND true)\n"
                           "add_test(NAME t_bug COMMAND sh -c \"test -f ${CMAKE_SOURCE_DIR}/FIXED\")\n",
         # what an old ceph GetGitRevisionDescription (before 9023446167a) takes as a detached checkout's commit:
@@ -104,6 +105,9 @@ int main(int c, char **v) {
     # a branch whose build is slow (for a rebuild while it builds)
     sh("git checkout -q -b slow base && touch SLOW && git add SLOW && git -c user.name=t -c user.email=t@t commit -qm slow "
        "&& git checkout -q main", cwd=d)
+    # a commit where one unrelated target fails to build (as a release ref's test binary can)
+    sh("git checkout -q -b broken fix && touch BROKEN && git add BROKEN && git -c user.name=t -c user.email=t@t commit "
+       "-qm broken && git checkout -q main", cwd=d)
     # a commit two plans build separately (a cleanup must not delete it under the one still waiting for it)
     sh("git branch share fix && git checkout -q share && git -c user.name=t -c user.email=t@t commit -q --allow-empty "
        "-m share && git checkout -q main", cwd=d)
@@ -321,6 +325,27 @@ tests:
         a = t["bug"]["attempts"][-1]
         check(t["bug"]["status"] == "passed" and (a.get("sha") or "").startswith(fix_sha[:11]),
               f"a rebuild during a build: tests run on the new ref, not the old build ({t['bug']['status']}, {a.get('sha')})")
+        print("per-build targets and accepted failed targets")
+        one = "\ntests: {x: {kind: shell, build: b, cmd: 'test -x $CEPH_BIN/fake_gtest'}}\n"
+        cq("submit", "-", inp="name: pbrk\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: broken}}" + one)
+        t = wait_done("pbrk")
+        b = plan("pbrk")["builds"][0]
+        check(b["status"] == "failed" and t["x"]["status"] == "blocked", f"one failed target fails the build ({b['status']})")
+        cq("submit", "-", inp="name: pacc\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: broken, "
+                              "accept_failed: ['CMakeFiles/broken*']}}" + one)
+        t = wait_done("pacc")
+        b = plan("pacc")["builds"][0]
+        check(b["status"] == "ready" and "broken" in (b["summary"] or "") and t["x"]["status"] == "passed",
+              f"accept_failed: the build is ready, and says what failed ({b['status']}: {b['summary']})")
+        cq("submit", "-", inp="name: ptgt\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: broken, "
+                              "targets: [fake_gtest]}}" + one)
+        t = wait_done("ptgt")
+        b = plan("ptgt")["builds"][0]
+        check(b["status"] == "ready" and t["x"]["status"] == "passed" and "reused" not in (b["summary"] or ""),
+              f"targets: only those are built, and a build with other options is not reused ({b['summary']})")
+        r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], capture_output=True, text=True, env=ENV,
+                           input="name: pbad\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix, targets: fake_gtest}}" + one)
+        check(r.returncode != 0 and "targets" in r.stderr, "targets must be a list")
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)

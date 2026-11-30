@@ -126,6 +126,17 @@ not. The user reads your answers.
   log_ignorelist_from: [qa/suites/krbd/direct-read-errors/conf.yaml]    # a suite's overrides: ceph: log-ignorelist
   cluster_log: ['$CHAOS_DIR/out/cluster.mon.*.log']                       # kvm only: where the rig's cluster logs
   ```
+- **A build's own targets:** by default a build makes every target, tests included. A release ref you only need
+  daemons from can fail on an unrelated test binary.
+
+  ```yaml
+  builds:
+    rel: {tree: main, ref: upstream/tentacle, accept_failed: ['bin/ceph_test_trim_caps']}   # ready if only these fail
+    min: {tree: main, ref: upstream/tentacle, targets: [vstart-base]}                       # build only these
+  ```
+
+  Both take glob patterns (ninja's output names). The build's summary lists what failed. Builds of one commit with
+  different options are separate builds: neither is reused for the other.
 - **`shell` and `kvm` tests need no build.**
 - **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
   `known-fail`. The site has its own list too.

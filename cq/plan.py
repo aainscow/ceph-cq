@@ -1,5 +1,6 @@
 """Test plans: validate a plan spec, resolve refs, expand globs, and write builds/tests rows."""
 import fnmatch
+import json
 import os
 import re
 import subprocess
@@ -85,6 +86,10 @@ def validate(spec):
             raise PlanError(f"build {bname!r} needs a tree")
         if "ref" not in b and "sha" not in b and b.get("ref") is None:
             b.setdefault("ref", "HEAD")
+        for k in ("targets", "accept_failed"):
+            v = b.get(k)
+            if v is not None and (not isinstance(v, list) or not v or not all(isinstance(x, str) and x for x in v)):
+                raise PlanError(f"build {bname!r}: {k} must be a non-empty list of strings, e.g. {k}: [bin/ceph-osd]")
         if b.get("ref") in refs:
             b["ref_name"] = b["ref"]
             b["ref"] = refs[b["ref"]]
@@ -160,6 +165,13 @@ def stages(spec):
     return out
 
 
+def build_opts(b):
+    """A build's own options (targets, accept_failed) as stored JSON, or None for the tree's defaults. Builds of one
+    commit with different options are different builds for reuse."""
+    o = {k: b[k] for k in ("targets", "accept_failed") if b.get(k)}
+    return json.dumps(o, sort_keys=True) if o else None
+
+
 def load_into_db(db, site, client, spec, priority=2):
     """Create the plan, its builds and tests. Returns the plan id. Replaces nothing: names must be new."""
     validate(spec)
@@ -178,9 +190,9 @@ def load_into_db(db, site, client, spec, priority=2):
         for bname, b in spec["builds"].items():
             tree, sha = resolved[bname]
             builds[bname] = db.x(
-                "INSERT INTO builds(plan_id, uid, name, tree, ref, sha, flavour, shared) VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO builds(plan_id, uid, name, tree, ref, sha, flavour, shared, opts) VALUES (?,?,?,?,?,?,?,?,?)",
                 pid, client["uid"], bname, tree, b.get("ref_name") or b.get("ref"), sha,
-                b.get("flavour", "default"), 1 if b.get("shared") else 0)
+                b.get("flavour", "default"), 1 if b.get("shared") else 0, build_opts(b))
         for tname, t in spec["tests"].items():
             if t.get("build") is None:
                 stg, cond = stages(spec).get(tname, (0, None))
