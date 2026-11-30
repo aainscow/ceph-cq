@@ -90,10 +90,39 @@ class Broker:
         waits for an hours-long build.)"""
         rows = [("a", r) for r in self.db.q("SELECT * FROM attempts WHERE status IN ('running','starting')")] + \
                [("b", r) for r in self.db.q("SELECT * FROM builds WHERE status='building'")]
+        booted = boot_time()
+        rerun = []
         for kind, r in rows:
             key = (kind, r["id"])
             d = r["dir"] if kind == "a" else self.build_log_dir(r)
             active = bool(r.get("unit")) and unit_active(r["unit"])
+            res = read_json(os.path.join(d, "result.json")) if d else None
+            if kind == "a":
+                began = r.get("started")
+            else:
+                try:
+                    began = os.path.getmtime(os.path.join(d, "step.json"))
+                except OSError:
+                    began = None
+            if not active and began and began < booted and not (res and res.get("status") == "passed"):
+                # the host went down under it (e.g. the weekly patch reboot): whatever it wrote while being killed
+                # (cancelled, failed) is not its result. Run it again; a pass written before the shutdown stands.
+                if kind == "a":
+                    self.db.x("UPDATE attempts SET status='queued', started=NULL, summary=? WHERE id=?",
+                              "waiting: re-queued: the host rebooted while it ran", r["id"])
+                    t = self.db.one("SELECT t.name, t.plan_id, p.name pname FROM tests t JOIN plans p ON t.plan_id=p.id "
+                                    "WHERE t.id=?", r["test_id"])
+                    what = f"{t['pname']}/{t['name']} #{r['n']}"
+                    self.db.event("rerun", f"{what} re-queued: the host rebooted while it ran"
+                                  f"{' (it had ' + res['status'] + ')' if res else ''}", uid=r["uid"], plan_id=t["plan_id"])
+                else:
+                    self.db.x("UPDATE builds SET status='pending' WHERE id=?", r["id"])
+                    p = self.db.one("SELECT name FROM plans WHERE id=?", r["plan_id"])
+                    what = f"{p['name'] if p else '?'}/build {r['name']}"
+                    self.db.event("build", f"{what}: building again: the host rebooted while it built",
+                                  uid=r["uid"], plan_id=r["plan_id"])
+                rerun.append(what)
+                continue
             if active:
                 ports = jload(r.get("ports"), {}) if kind == "a" else {}
                 block = ports.get("base")
@@ -108,7 +137,7 @@ class Broker:
                                      "uid": r["uid"], "ports": block, "locks": ports.get("locked") or [], "alone": False,
                                      "dir": d, "started": r.get("started") or now(), "test_kind": test_kind}
                 print(f"cq-broker: re-adopted {r['unit']}", flush=True)
-            elif d and read_json(os.path.join(d, "result.json")):
+            elif res:
                 self.running[key] = {"proc": None, "unit": None, "kind": "test" if kind == "a" else "build",
                                      "uid": r["uid"], "ports": None, "locks": [], "alone": False, "dir": d,
                                      "started": r.get("started") or now(), "done": True}
@@ -116,6 +145,10 @@ class Broker:
                 self.db.x("UPDATE attempts SET status='queued', started=NULL WHERE id=?", r["id"])
             else:
                 self.db.x("UPDATE builds SET status='pending' WHERE id=?", r["id"])
+        if rerun:
+            self.db.event("host", f"the host booted at {time.strftime('%m-%d %H:%M', time.gmtime(booted))} UTC while "
+                          f"{len(rerun)} step(s) ran; they run again: {', '.join(rerun[:8])}"
+                          f"{'...' if len(rerun) > 8 else ''}")
 
     # ------------------------------------------------------------------ prompts: versions and notices
     _pv = {"t": 0, "v": {}}
@@ -129,7 +162,7 @@ class Broker:
                 if f.endswith((".md", ".yaml")) and f != "CHANGES.md":
                     name = f.rsplit(".", 1)[0]
                     name = name[6:] if name.startswith("guide-") else name
-                    v[name] = hashlib.sha256(open(os.path.join(self.PROMPTS, f), "rb").read()).hexdigest()[:12]
+                    v[name] = hashlib.sha256(self.prompt_text(f).encode()).hexdigest()[:12]
             self._pv = {"t": now(), "v": v}
         return self._pv["v"]
 
@@ -205,6 +238,19 @@ class Broker:
         self.db.x("UPDATE clients SET news_seen=? WHERE id=?", now(), c["id"])
         return {"changes": ch}
 
+    def prompt_text(self, fname):
+        """A guide as chats see it: the repo's text, then this host's addition (site local_prompts), if any."""
+        text = open(os.path.join(self.PROMPTS, fname)).read()
+        local = self.site.get("local_prompts")
+        if local and fname.endswith(".md"):
+            try:
+                extra = open(os.path.join(local, fname)).read().strip()
+            except OSError:
+                extra = ""
+            if extra:
+                text = text.rstrip() + "\n\n## On this host\n\n" + extra + "\n"
+        return text
+
     def op_guide(self, uid, req):
         c = self.client(uid, req.get("name")) if req.get("name") else None
         v = self.prompt_versions()
@@ -218,7 +264,7 @@ class Broker:
                                         else f"{t}.yaml"))
         if c:
             self.mark_seen(c, [t])
-        return {"text": open(f).read(), "version": v[t]}
+        return {"text": self.prompt_text(os.path.basename(f)), "version": v[t]}
 
     def broadcast_prompt_changes(self):
         """At start (a deploy): if prompts changed since the last broadcast, message every chat that had read a
@@ -296,7 +342,7 @@ class Broker:
         plans = self.plan_rows(c["id"])
         self.mark_seen(c, ["primer"])
         try:
-            primer = open(os.path.join(self.PROMPTS, "primer.md")).read()
+            primer = self.prompt_text("primer.md")
         except OSError:
             primer = ""
         return {"client": c, "plans": plans, "primer": primer, "version": self.version(), "mode": "root" if self.root_mode else "shared-identity",
@@ -2073,6 +2119,17 @@ def read_json(p):
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def boot_time():
+    """When this host booted (epoch s). CQ_BOOT_TIME overrides it, for tests."""
+    if os.environ.get("CQ_BOOT_TIME"):
+        return float(os.environ["CQ_BOOT_TIME"])
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    return 0.0
 
 
 def unit_active(unit):

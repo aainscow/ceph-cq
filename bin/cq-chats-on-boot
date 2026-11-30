@@ -1,0 +1,33 @@
+#!/bin/bash
+# Resume Claude chats in tmux after a boot (run by cq-chats.service as their user).
+# Chats: ~/.config/cq/chats-on-boot, one per line: <window> <session id> <dir>. Each gets one tmux window in the
+# tmux session "chats", started as `claude --resume <id> "<boot prompt>"`. Attach with: tmux attach -t chats
+# CQ_CHATS_DRYRUN=1 runs `claude --version` in place of each chat (to check the service can start them).
+set -u
+conf=${CQ_CHATS_CONF:-$HOME/.config/cq/chats-on-boot}
+sess=${CQ_CHATS_SESSION:-chats}
+[ -f "$conf" ] || { echo "no $conf"; exit 0; }
+claude=$(command -v claude || echo "$HOME/.local/bin/claude")
+if tmux has-session -t "$sess" 2>/dev/null; then
+    echo "tmux session $sess exists already; not starting chats twice"; exit 0
+fi
+first=1
+while read -r win id dir _; do
+    case "$win" in ''|\#*) continue ;; esac
+    pf="$HOME/.config/cq/boot-prompt-$win.txt"
+    if [ -f "$pf" ]; then prompt=$(cat "$pf"); else
+        prompt="The host has just booted (probably the weekly patch reboot) and cq-chats.service resumed this chat. Re-arm any background waiters you had, check what the reboot interrupted, and tell the user in a few lines."
+    fi
+    if [ "${CQ_CHATS_DRYRUN:-}" = 1 ]; then
+        cmd=$(printf '%q --version; echo would resume %q in %q; sleep 30' "$claude" "$id" "$dir")
+    else
+        cmd=$(printf '%q --resume %q %q' "$claude" "$id" "$prompt")
+    fi
+    if [ $first = 1 ]; then
+        tmux new-session -d -s "$sess" -n "$win" -c "$dir" "bash -lc $(printf '%q' "$cmd"); exec bash -l"
+        first=0
+    else
+        tmux new-window -t "$sess" -n "$win" -c "$dir" "bash -lc $(printf '%q' "$cmd"); exec bash -l"
+    fi
+    echo "started $win ($id) in tmux session $sess"
+done < "$conf"

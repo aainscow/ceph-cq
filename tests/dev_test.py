@@ -122,7 +122,11 @@ def main():
     shutil.copytree(os.path.join(REPO, "prompts"), os.path.join(work, "prompts"))
     with open(site, "w") as f:
         f.write(f"root: {work}/root\nmax_steps: 3\nmax_build_jobs: 4\nmin_free_gb: 1\nccache_dir: {work}/ccache\n"
-                f"port_base: 31000\ncluster_ram_dir: {work}/clusters-ram\nprompts_dir: {work}/prompts\ntrees:\n  toy: {{repo: {toy}, toolchain: system, targets: [all], submodules: false}}\n")
+                f"port_base: 31000\ncluster_ram_dir: {work}/clusters-ram\nprompts_dir: {work}/prompts\n"
+                f"local_prompts: {work}/local-prompts\ntrees:\n  toy: {{repo: {toy}, toolchain: system, targets: [all], submodules: false}}\n")
+    os.makedirs(os.path.join(work, "local-prompts"))
+    with open(os.path.join(work, "local-prompts", "guide-areas.md"), "w") as f:
+        f.write("LOCAL TREE NOTE: the downstream tree here uses GCC 11.\n")
     ENV = dict(os.environ, CQ_SITE=site)
     broker = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
                               stdout=open(os.path.join(work, "broker.log"), "w"), stderr=subprocess.STDOUT)
@@ -447,6 +451,10 @@ tests:
         check("changed: plan" in r.stderr and "new:     extra" in r.stderr and "the new thing" in r.stderr,
               "a changed guide the chat read, and a new one, are announced on its next command")
         check("NEW RULE" in cq("guide", "plan"), "cq guide serves the current version")
+        g = cq("guide", "areas")
+        check("## On this host" in g and "LOCAL TREE NOTE" in g and "LOCAL TREE NOTE" not in open(
+              os.path.join(work, "prompts", "guide-areas.md")).read(),
+              "a guide gets this host's addition (site local_prompts), kept out of the repo's text")
         r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=ENV)
         check("changed: plan" not in r.stderr, "re-reading a guide clears its notice")
         check("the new thing" in cq("news"), "cq news shows the changelog entries")
@@ -540,6 +548,70 @@ tests:
         finally:
             broker3.terminate()
             broker3.wait(30)
+        print("after a reboot, steps the shutdown killed run again")
+        with open(site_yaml, "w") as f:
+            f.write(conf)                       # the normal floor again
+        env4 = dict(ENV)
+        broker4 = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=env4,
+                                   stdout=open(os.path.join(work, "broker4.log"), "w"), stderr=subprocess.STDOUT)
+        n2 = "cq dev test 2"
+        cq2 = lambda *a, inp=None: subprocess.run([*CQ, "--name", n2, *a], input=inp, capture_output=True, text=True,
+                                                  env=ENV).stdout
+        for _ in range(720):
+            if subprocess.run([*CQ, "--name", n2, "chats"], capture_output=True, env=ENV).returncode == 0:
+                break
+            time.sleep(0.25)
+        cq2("submit", "-", inp="name: pboot\nreview: {skip: dev}\ntests: {s: {kind: shell, cmd: 'sleep 12; echo slept'}}\n")
+        adir = None
+        for _ in range(120):
+            p = json.loads(cq2("--json", "show", "pboot"))["plan"]
+            at = p["tests"][0]["attempts"]
+            if p["tests"][0]["status"] == "running" and at and at[-1].get("dir"):
+                adir = at[-1]["dir"]
+                break
+            time.sleep(0.5)
+        # the shutdown: the broker goes, the step is stopped and leaves the result an executor writes when systemd
+        # stops it (seen 11-30 03:30: {status: cancelled, rc: -1}); written here, so the test doesn't race the handler
+        broker4.kill()
+        broker4.wait(30)
+        # by exact argument, not pkill -f: a substring also matches the shell that started this test
+        for pid in os.listdir("/proc"):
+            try:
+                argv = open(f"/proc/{pid}/cmdline", "rb").read().decode(errors="replace").split("\0")
+            except (OSError, ValueError):
+                continue
+            if os.path.join(adir, "step.json") in argv or "sleep 12; echo slept" in argv:
+                try:
+                    os.kill(int(pid), 9)
+                except (OSError, ValueError):
+                    pass
+        with open(os.path.join(adir, "result.json"), "w") as f:
+            json.dump({"status": "cancelled", "rc": -1, "summary": "rc=-1 | stopped by the shutdown"}, f)
+        killed = "cancelled"
+        # the boot: a new broker, on a host that booted after the step started
+        env5 = dict(ENV, CQ_BOOT_TIME=str(time.time()))
+        broker5 = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=env5,
+                                   stdout=open(os.path.join(work, "broker5.log"), "w"), stderr=subprocess.STDOUT)
+        try:
+            for _ in range(720):
+                if subprocess.run([*CQ, "--name", n2, "chats"], capture_output=True, env=ENV).returncode == 0:
+                    break
+                time.sleep(0.25)
+            t = None
+            for _ in range(60):
+                p = json.loads(cq2("--json", "show", "pboot"))["plan"]
+                if p["state"] == "done":
+                    t = p["tests"][0]
+                    break
+                time.sleep(1)
+            ev = cq2("events")
+            check(killed in ("cancelled", "failed", "error") and t and t["status"] == "passed"
+                  and "host rebooted" in ev,
+                  f"a step the shutdown killed ({killed}) runs again after the boot and passes "
+                  f"({t and t['status']}; event: {'host rebooted' in ev})")
+        finally:
+            broker5.terminate()
+            broker5.wait(60)
         wt = sh(f"git -C {toy} worktree list")
         check(wt.count("\n") == 1, "builds never register worktrees in the source repo")
     finally:
