@@ -712,7 +712,11 @@ class Broker:
         b = self.db.one("SELECT * FROM builds WHERE plan_id=? AND name=?", p["id"], req.get("build"))
         if not b:
             raise ValueError(f"no build {req.get('build')!r} in {p['name']}")
-        sha = planmod.resolve(self.site, b["tree"], req.get("ref") or b["ref"])
+        # the build's ref, or --ref, may be one of the plan's aliases (refs: {base: <git ref>}): the builds table keeps
+        # the alias, so resolve it through the plan's refs
+        ref = req.get("ref") or b["ref"]
+        aliases = jload(p["spec"]).get("refs") or {}
+        sha = planmod.resolve(self.site, b["tree"], aliases.get(ref, ref))
         r = self.running.get(("b", b["id"]))
         if r:
             # a build of the old ref is still running: stop it, and never let its result stand for the new ref
@@ -722,7 +726,7 @@ class Broker:
             if r.get("proc") is not None:
                 terminate(r["proc"])
         self.db.x("UPDATE builds SET sha=?, ref=?, status='pending', path=NULL, summary=NULL WHERE id=?",
-                  sha, req.get("ref") or b["ref"], b["id"])
+                  sha, ref, b["id"])
         n = 0
         if not req.get("no_rerun"):
             for t in self.db.q("SELECT * FROM tests WHERE build_id=? AND base_of IS NULL", b["id"]):

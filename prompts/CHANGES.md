@@ -86,3 +86,7 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
 - `flavour: crimson` builds crimson-osd. A `vstart` test takes `crimson: true`, `objectstore` (cyanstore,
   seastore, bluestore, memstore), `crimson_smp` and `vstart_args`. See "Crimson" in `cq guide`.
 - A build can add `cmake_args`, which come after the tree's.
+
+## 2026-11-30 13:50 primer: crimson's build packages; cq rebuild takes ref aliases
+- If a crimson build's cmake can't find a seastar dependency, install the crimson BuildRequires with `cq pkg`.
+- `cq rebuild` now resolves the plan's `refs:` aliases, for the build's own ref and for `--ref`.

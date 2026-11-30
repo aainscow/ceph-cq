@@ -159,6 +159,8 @@ not. The user reads your answers.
   vstart's crimson mode sets `osd pool default crimson = true`, so EC pools come out optimized. The crash check
   counts crimson-osd processes and reads crimson's assert and abort lines. A crimson build is a full build of its
   own (several GB), so share one per commit.
+  Crimson needs build packages a classic build doesn't (seastar's hwloc, GnuTLS and others): if cmake stops in
+  seastar with "Could NOT find ...", install the `with crimson` BuildRequires from ceph.spec.in with `cq pkg`.
 - **`shell` and `kvm` tests need no build.**
 - **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
   `known-fail`. The site has its own list too.
