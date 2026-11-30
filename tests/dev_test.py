@@ -349,6 +349,16 @@ tests:
                            capture_output=True, text=True, env=ENV)
         b = plan("palias")["builds"][0]
         check(r.returncode == 0 and b["sha"] == fix_sha, f"rebuild --ref takes a plan alias ({r.stderr.strip()[-90:]})")
+        print("a rebuild onto another commit leaves no orphan build dir")
+        cq("submit", "-", inp="name: porph\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\n"
+                              "tests: {x: {kind: shell, build: b, cmd: 'true'}}\n")
+        wait_done("porph")
+        old_top = os.path.dirname(os.path.dirname(plan("porph")["builds"][0]["path"].rstrip("/")))
+        cq("rebuild", "porph", "b", "--ref", "slow")
+        wait_done("porph")
+        r = json.loads(cq("--json", "clean", "builds", "--dry-run"))
+        check(os.path.isdir(old_top) and old_top in [i["path"] for i in r["items"]],
+              f"cleanup finds the dir a rebuild left behind ({os.path.basename(old_top)})")
         print("per-build targets and accepted failed targets")
         one = "\ntests: {x: {kind: shell, build: b, cmd: 'test -x $CEPH_BIN/fake_gtest'}}\n"
         cq("submit", "-", inp="name: pbrk\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: broken}}" + one)
