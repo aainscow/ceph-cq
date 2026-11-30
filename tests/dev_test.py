@@ -335,6 +335,20 @@ tests:
         a = t["bug"]["attempts"][-1]
         check(t["bug"]["status"] == "passed" and (a.get("sha") or "").startswith(fix_sha[:11]),
               f"a rebuild during a build: tests run on the new ref, not the old build ({t['bug']['status']}, {a.get('sha')})")
+        print("a rebuild of a build whose ref is a plan alias (refs:)")
+        base_sha = sh("git rev-parse base", cwd=toy).strip()
+        cq("submit", "-", inp="name: palias\nreview: {skip: dev}\nrefs: {old: base, new: fix}\n"
+                              "builds: {b: {tree: toy, ref: old}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n")
+        wait_done("palias")
+        r = subprocess.run([*CQ, "--name", NAME, "rebuild", "palias", "b", "--no-rerun"], capture_output=True, text=True,
+                           env=ENV)
+        b = plan("palias")["builds"][0]
+        check(r.returncode == 0 and b["sha"] == base_sha,
+              f"rebuild without --ref uses the alias's ref, not a git ref named 'old' ({r.stderr.strip()[-90:]})")
+        r = subprocess.run([*CQ, "--name", NAME, "rebuild", "palias", "b", "--ref", "new", "--no-rerun"],
+                           capture_output=True, text=True, env=ENV)
+        b = plan("palias")["builds"][0]
+        check(r.returncode == 0 and b["sha"] == fix_sha, f"rebuild --ref takes a plan alias ({r.stderr.strip()[-90:]})")
         print("per-build targets and accepted failed targets")
         one = "\ntests: {x: {kind: shell, build: b, cmd: 'test -x $CEPH_BIN/fake_gtest'}}\n"
         cq("submit", "-", inp="name: pbrk\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: broken}}" + one)
@@ -557,13 +571,13 @@ tests:
                                       text=True, env=ENV).stdout)
         check(len(r["plans"]) >= 4, "rename keeps the chat's plans")
         broker.terminate()
-        broker.wait(30)
+        broker.wait(180)
         with open(os.path.join(work, "prompts", "guide-debug.md"), "a") as f:
             f.write("\nanother change\n")
         cq_ = lambda: None
         broker2 = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
                                    stdout=open(os.path.join(work, "broker2.log"), "w"), stderr=subprocess.STDOUT)
-        for _ in range(120):
+        for _ in range(720):            # as at the first start: a loaded host can take minutes
             if os.path.exists(os.path.join(work, "root", "broker.sock")):
                 try:
                     r = subprocess.run([*CQ, "--name", "cq dev test 2", "msg", "inbox"], capture_output=True,
@@ -576,7 +590,7 @@ tests:
         check("guidance changed" in r.stdout and "debug" in r.stdout,
               "a restart (deploy) with changed guides messages the chats that read them")
         broker2.terminate()
-        broker2.wait(30)
+        broker2.wait(180)
         print("no build starts below the disk floor")
         site_yaml = os.path.join(work, "site.yaml")
         with open(site_yaml) as f:
@@ -675,7 +689,7 @@ tests:
         check(wt.count("\n") == 1, "builds never register worktrees in the source repo")
     finally:
         broker.terminate()
-        broker.wait(30)
+        broker.wait(180)
     print(f"\n{'ALL PASSED' if not fails else f'{len(fails)} FAILED: ' + '; '.join(fails)}  (work dir {work})")
     if not fails and len(sys.argv) < 2:
         sh(f"git -C {toy} worktree prune", check=False)
