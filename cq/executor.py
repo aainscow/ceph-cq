@@ -31,8 +31,10 @@ class Step:
     def say(self, msg):
         self.log.write(f"### {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC {msg}\n")
 
-    def run(self, cmd, cwd, env=None, shell=False, timeout=None):
-        """Run a command in its own session, output to step.log. Returns (rc, timed_out)."""
+    def run(self, cmd, cwd, env=None, shell=False, timeout=None, keep_session=False):
+        """Run a command in its own session, output to step.log. Returns (rc, timed_out). keep_session: a command
+        that starts daemons meant to outlive it (vstart.sh: ceph-mds never leaves its session) keeps its session
+        unless it timed out; the caller stops those daemons."""
         self.say(f"$ {cmd if shell else ' '.join(cmd)}   (in {cwd})")
         e = dict(os.environ)
         e.update(env or {})
@@ -45,7 +47,7 @@ class Step:
         except subprocess.TimeoutExpired:
             rc, to = -15, True
         # the step's whole session goes: daemons a test forgot (or a killed test's) must not outlive it
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        for sig in (signal.SIGTERM, signal.SIGKILL) if to or not keep_session else ():
             try:
                 os.killpg(p.pid, sig)
             except ProcessLookupError:
@@ -661,7 +663,8 @@ def do_vstart(st):
             except OSError:
                 pass
             fcntl.flock(lf, fcntl.LOCK_EX)
-            rc, to = st.run(vcmd, cwd=bdir, env=venv, timeout=1200)
+            # the cluster's daemons outlive vstart.sh; stop_cluster stops them (by -c D/ceph.conf)
+            rc, to = st.run(vcmd, cwd=bdir, env=venv, timeout=1200, keep_session=True)
             if rc == 0:
                 # vstart can report success with OSDs that never joined (the cephx start-up race)
                 for _ in range(24):
