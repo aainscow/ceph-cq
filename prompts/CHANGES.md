@@ -81,3 +81,8 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
 ## 2026-11-30 08:40 primer: a build's own targets
 - `targets: [...]` builds only those ninja targets. `accept_failed: [...]` (globs) makes a build ready when only
   those targets fail, e.g. a release ref's test binary that doesn't link with this host's toolchain.
+
+## 2026-11-30 13:05 primer: crimson builds and crimson OSDs; a build's own cmake_args
+- `flavour: crimson` builds crimson-osd. A `vstart` test takes `crimson: true`, `objectstore` (cyanstore,
+  seastore, bluestore, memstore), `crimson_smp` and `vstart_args`. See "Crimson" in `cq guide`.
+- A build can add `cmake_args`, which come after the tree's.

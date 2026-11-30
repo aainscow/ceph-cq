@@ -18,8 +18,11 @@ KINDS = {
                                               "cluster_log_check", "log_ignorelist", "log_ignorelist_from"]},
     "vstart": {"required": ["workloads"], "optional": ["mons", "osds", "mgrs", "mdss", "disk", "pools", "commands",
                                                        "options", "retries", "env", "keep_on_fail",
-                                                       "cluster_log_check", "log_ignorelist", "log_ignorelist_from"]},
+                                                       "cluster_log_check", "log_ignorelist", "log_ignorelist_from",
+                                                       "crimson", "crimson_smp", "objectstore", "vstart_args"]},
 }
+OBJECTSTORES = ("bluestore", "memstore", "cyanstore", "seastore")    # vstart.sh --<name>
+CRIMSON_ONLY = ("cyanstore", "seastore")
 WORKLOADS = {"gtest": ["binary"], "io_sequence": [], "shell": ["cmd"]}
 COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority", "why"]
 NO_BUILD_OK = ("shell", "kvm")
@@ -86,7 +89,7 @@ def validate(spec):
             raise PlanError(f"build {bname!r} needs a tree")
         if "ref" not in b and "sha" not in b and b.get("ref") is None:
             b.setdefault("ref", "HEAD")
-        for k in ("targets", "accept_failed"):
+        for k in ("targets", "accept_failed", "cmake_args"):
             v = b.get(k)
             if v is not None and (not isinstance(v, list) or not v or not all(isinstance(x, str) and x for x in v)):
                 raise PlanError(f"build {bname!r}: {k} must be a non-empty list of strings, e.g. {k}: [bin/ceph-osd]")
@@ -115,6 +118,19 @@ def validate(spec):
         if cw and cw not in spec["builds"]:
             raise PlanError(f"test {tname!r}: compare_with {cw!r} is not a build")
         if kind == "vstart":
+            if "crimson" in t and not isinstance(t["crimson"], bool):
+                raise PlanError(f"test {tname!r}: crimson is true or false")
+            smp = t.get("crimson_smp")
+            if smp is not None and (not isinstance(smp, int) or isinstance(smp, bool) or smp < 1):
+                raise PlanError(f"test {tname!r}: crimson_smp is a number of reactor cores per OSD (1 or more)")
+            os_ = t.get("objectstore")
+            if os_ is not None and os_ not in OBJECTSTORES:
+                raise PlanError(f"test {tname!r}: objectstore is one of {', '.join(OBJECTSTORES)}")
+            if os_ in CRIMSON_ONLY and not t.get("crimson"):
+                raise PlanError(f"test {tname!r}: objectstore {os_} needs crimson: true")
+            va = t.get("vstart_args")
+            if va is not None and (not isinstance(va, list) or not all(isinstance(x, str) and x for x in va)):
+                raise PlanError(f"test {tname!r}: vstart_args is a list of vstart.sh arguments, e.g. [--msgr2]")
             for i, w in enumerate(t["workloads"]):
                 wt = w.get("type") if isinstance(w, dict) else None
                 if wt not in WORKLOADS:
@@ -166,9 +182,9 @@ def stages(spec):
 
 
 def build_opts(b):
-    """A build's own options (targets, accept_failed) as stored JSON, or None for the tree's defaults. Builds of one
+    """A build's own options (targets, accept_failed, cmake_args) as stored JSON, or None for the tree's defaults. Builds of one
     commit with different options are different builds for reuse."""
-    o = {k: b[k] for k in ("targets", "accept_failed") if b.get(k)}
+    o = {k: b[k] for k in ("targets", "accept_failed", "cmake_args") if b.get(k)}
     return json.dumps(o, sort_keys=True) if o else None
 
 

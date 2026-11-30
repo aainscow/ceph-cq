@@ -233,9 +233,25 @@ def cluster_log_problems(globs, pats, since=0):
     return bad
 
 
+# what a build's flavour adds to the tree's cmake_args (other flavours only name the build dir)
+FLAVOUR_CMAKE_ARGS = {"crimson": ["-DWITH_CRIMSON=ON"]}
+
+
+def flavour_cmake_args(flavour, src):
+    args = list(FLAVOUR_CMAKE_ARGS.get(flavour or "", []))
+    if "-DWITH_CRIMSON=ON" in args:
+        # WITH_CRIMSON_SPDK defaults on, and its configure fails without the src/spdk/dpdk submodule
+        dpdk = os.path.join(src, "src", "spdk", "dpdk")
+        if not (os.path.isdir(dpdk) and os.listdir(dpdk)):
+            args.append("-DWITH_CRIMSON_SPDK=OFF")
+    return args
+
+
 def configure(st, bdir, src, tree, env):
     os.makedirs(bdir, exist_ok=True)
-    args = ["cmake", "-G", "Ninja", "-S", src, "-B", bdir, *tree.get("cmake_args", [])]
+    # the tree's args, then the flavour's, then the build's own (cmake takes the last -D of a name)
+    args = ["cmake", "-G", "Ninja", "-S", src, "-B", bdir, *tree.get("cmake_args", []),
+            *flavour_cmake_args(st.s.get("flavour"), src), *(st.s.get("cmake_args") or [])]
     if tree.get("env_script"):
         cmd = f". {tree['env_script']} && " + " ".join(sh(a) for a in args)
         return st.run(cmd, cwd=bdir, env=env, shell=True)
@@ -615,6 +631,13 @@ def do_vstart(st):
     venv = dict(env, MON=str(t.get("mons", 1)), MGR=str(t.get("mgrs", 1)), MDS=str(mdss), OSD=str(nosd),
                 FS="1" if mdss else "0")
     vcmd = [os.path.join(s["src_dir"], "src/vstart.sh"), "-n", "-x", "--without-dashboard"]
+    if t.get("crimson"):
+        # as crimson developers run it: the OSDs' output in out/ (where the crash check reads it), and no restart
+        # wrapper, so a crashed OSD stays down
+        vcmd += ["--crimson", "--crimson-smp", str(t.get("crimson_smp", 1)), "--no-restart", "--redirect-output"]
+    if t.get("objectstore"):
+        vcmd.append("--" + t["objectstore"])
+    vcmd += [str(a) for a in t.get("vstart_args") or []]
     for o in t.get("options") or []:
         vcmd += ["-o", o]
     ceph = [os.path.join(bdir, "bin/ceph"), "-c", conf]
@@ -787,7 +810,7 @@ def stop_cluster(st, D):
         subprocess.run(["fusermount", "-uz", mp], capture_output=True)
     uid = str(os.getuid())
     subprocess.run(["pkill", "-KILL", "-u", uid, "-f", rf"(ceph|rbd)-fuse .*-c {re.escape(D)}/ceph\.conf"])
-    pat = rf"ceph-(mon|osd|mgr|mds) .*-c {re.escape(D)}/ceph\.conf"
+    pat = rf"(ceph-(mon|osd|mgr|mds)|crimson-osd) .*-c {re.escape(D)}/ceph\.conf"
     for sig, wait in (("-TERM", 90), ("-KILL", 15)):
         if subprocess.run(["pgrep", "-u", uid, "-f", pat], capture_output=True).returncode != 0:
             break
@@ -802,7 +825,7 @@ def stop_cluster(st, D):
 def cluster_check(D, nosd, seen):
     """A crash since the last check: OSD processes missing, or a log newly showing an assert or a signal."""
     import glob
-    pat = rf"ceph-osd .*-c {re.escape(D)}/ceph\.conf"
+    pat = rf"(ceph|crimson)-osd .*-c {re.escape(D)}/ceph\.conf"
     up = len(subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", pat], capture_output=True, text=True).stdout.split())
     asserts = []
     for p in glob.glob(os.path.join(D, "out", "*.log")):
@@ -810,7 +833,10 @@ def cluster_check(D, nosd, seen):
         if b in seen:
             continue
         with open(p, "rb") as f:
-            if re.search(rb"FAILED ceph_assert|Caught signal \((?!Terminated)", f.read()):
+            # classic: FAILED ceph_assert / Caught signal; crimson: "In function '...', ceph_assert(...)" and
+            # seastar's "Aborting on shard N"
+            if re.search(rb"FAILED ceph_assert|Caught signal \((?!Terminated)|In function '[^'\n]*', ceph_assert\("
+                         rb"|Aborting on shard \d", f.read()):
                 asserts.append(b)
     seen.update(asserts)
     bad = []

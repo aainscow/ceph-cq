@@ -1675,7 +1675,7 @@ class Broker:
             self.mkdir_for(os.path.dirname(self.mirror_path(b)), b["uid"], shared=bool(b["shared"]))
         cc = self.site.ccache_dir(tree["toolchain"])
         step = {"kind": "build", "tree": b["tree"], "tree_cfg": tree, "sha": b["sha"], "build_path": top,
-                "mirror": self.mirror_path(b),
+                "mirror": self.mirror_path(b), "flavour": b["flavour"],
                 "ccache_dir": cc, "jobs": self.site["max_build_jobs"], "timeout": 4 * 3600,
                 **(json.loads(b["opts"]) if b.get("opts") else {})}
         sp = os.path.join(ldir, "step.json")

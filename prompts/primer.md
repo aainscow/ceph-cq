@@ -137,6 +137,28 @@ not. The user reads your answers.
 
   Both take glob patterns (ninja's output names). The build's summary lists what failed. Builds of one commit with
   different options are separate builds: neither is reused for the other.
+  `cmake_args: [-DCMAKE_BUILD_TYPE=RelWithDebInfo]` adds to the tree's cmake arguments (yours come last, so they
+  win), and is a build option like these.
+- **Crimson:** a build with `flavour: crimson` is configured with `-DWITH_CRIMSON=ON` (and without SPDK unless the
+  tree has the dpdk submodule). A `vstart` test on it runs crimson OSDs:
+
+  ```yaml
+  builds:
+    cr: {tree: main, ref: upstream/main, flavour: crimson}
+  tests:
+    ec-write:
+      kind: vstart
+      build: cr
+      crimson: true            # vstart.sh --crimson --crimson-smp 1 --no-restart --redirect-output
+      objectstore: cyanstore   # or seastore; bluestore and memstore too (cyanstore and seastore need crimson)
+      pools: [{name: ecp, type: erasure}]
+      workloads: [{type: shell, cmd: 'bin/rados -p ecp put o /etc/hosts && bin/rados -p ecp get o -'}]
+  ```
+
+  `crimson_smp: N` sets the reactor cores per OSD, and `vstart_args: [...]` passes any other vstart.sh arguments.
+  vstart's crimson mode sets `osd pool default crimson = true`, so EC pools come out optimized. The crash check
+  counts crimson-osd processes and reads crimson's assert and abort lines. A crimson build is a full build of its
+  own (several GB), so share one per commit.
 - **`shell` and `kvm` tests need no build.**
 - **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
   `known-fail`. The site has its own list too.
