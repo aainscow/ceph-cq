@@ -86,8 +86,16 @@ int main(int c, char **v) {
   printf("x.cc:2: Skipped\nneeds a feature\n[  PASSED  ] 2 tests.\n[  SKIPPED ] 1 test, listed below:\n[  SKIPPED ] Suite.NeedsFeature\n"); return 0;
 }
 ''',
-        # a vstart.sh that only says how it was called (a crimson test's arguments), then fails
-        "src/vstart.sh": '#!/bin/bash\necho "toy vstart: $*"\nexit 1\n',
+        # a vstart.sh that says how it was called (a crimson test's arguments), then fails, unless asked for an MDS:
+        # then a fake cluster comes up, an OSD that leaves vstart's session (as ceph-osd does) and an MDS that stays
+        # in it (as ceph-mds does), with a bin/ceph that says the OSD is up
+        "src/vstart.sh": '#!/bin/bash\necho "toy vstart: $*"\n[ "${MDS:-0}" -gt 0 ] || exit 1\n'
+                         'mkdir -p bin "$VSTART_DEST/out"\n'
+                         'printf \'#!/bin/sh\\necho "{\\\\"num_up_osds\\\\": 1}"\\n\' > bin/ceph; chmod +x bin/ceph\n'
+                         'setsid perl -e \'$0 = shift; sleep 600\' "ceph-osd -i 0 -c $VSTART_DEST/ceph.conf" '
+                         '</dev/null >/dev/null 2>&1 &\n'
+                         'perl -e \'$0 = shift; sleep 600\' "ceph-mds -i a -c $VSTART_DEST/ceph.conf" '
+                         '</dev/null >/dev/null 2>&1 &\nexit 0\n',
         "qa/standalone/misc/pass.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\nTEST_ok() { echo fine; }\nTEST_ok\n',
         "qa/standalone/misc/leaves.sh": '#!/bin/bash\nmkdir -p td/leaves && echo daemon-log > td/leaves/osd.0.log\n'
                                         'TEST_x() { return 1; }\nTEST_x\n',
@@ -433,6 +441,14 @@ tests:
             pass
         check(proc.poll() is not None, "teardown stops the cluster's crimson-osd")
         proc.kill()
+        print("a vstart test with mdss: the MDS daemons outlive vstart.sh (feature #7)")
+        cq("submit", "-", inp="name: pmds\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              "  fs: {kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, "
+                              "workloads: [{type: shell, cmd: 'pgrep -f \"ceph-md[s] -i a -c $VSTART_DEST/\"'}]}\n")
+        t = wait_done("pmds")
+        check(t["fs"]["status"] == "passed", f"the MDS vstart started is still running for the workloads ({t['fs']['status']})")
+        left = subprocess.run(["pgrep", "-f", f"ceph-(osd|md[s]) -i . -c {work}/clusters-ram"], capture_output=True, text=True).stdout
+        check(not left.strip(), f"teardown stops the cluster's MDS and OSD ({left.split()})")
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)
