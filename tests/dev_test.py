@@ -7,6 +7,7 @@ cleanup, cancel and rename.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -56,12 +57,14 @@ def wait_done(name, timeout=180):
 def make_toy(d):
     os.makedirs(f"{d}/qa/standalone/misc")
     os.makedirs(f"{d}/qa/standalone/conc")
+    os.makedirs(f"{d}/src")
     files = {
         "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
                           "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)\nadd_executable(fake_gtest fake.c)\n"
                           "add_custom_target(slowdown ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/SLOW || sleep 12\")\n"
                           "add_custom_target(gitver ALL COMMAND sh ${CMAKE_SOURCE_DIR}/gitver.sh ${CMAKE_SOURCE_DIR})\n"
                           "add_custom_target(broken ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/BROKEN\")\n"
+                          "if(WITH_CRIMSON)\nadd_executable(crimson-osd fake.c)\nendif()\n"
                           "enable_testing()\nadd_test(NAME t_ok COMMAND true)\n"
                           "add_test(NAME t_bug COMMAND sh -c \"test -f ${CMAKE_SOURCE_DIR}/FIXED\")\n",
         # what an old ceph GetGitRevisionDescription (before 9023446167a) takes as a detached checkout's commit:
@@ -83,6 +86,8 @@ int main(int c, char **v) {
   printf("x.cc:2: Skipped\nneeds a feature\n[  PASSED  ] 2 tests.\n[  SKIPPED ] 1 test, listed below:\n[  SKIPPED ] Suite.NeedsFeature\n"); return 0;
 }
 ''',
+        # a vstart.sh that only says how it was called (a crimson test's arguments), then fails
+        "src/vstart.sh": '#!/bin/bash\necho "toy vstart: $*"\nexit 1\n',
         "qa/standalone/misc/pass.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\nTEST_ok() { echo fine; }\nTEST_ok\n',
         "qa/standalone/misc/leaves.sh": '#!/bin/bash\nmkdir -p td/leaves && echo daemon-log > td/leaves/osd.0.log\n'
                                         'TEST_x() { return 1; }\nTEST_x\n',
@@ -96,6 +101,7 @@ int main(int c, char **v) {
     for f, c in files.items():
         with open(os.path.join(d, f), "w") as fh:
             fh.write(c)
+    os.chmod(f"{d}/src/vstart.sh", 0o755)
     sh("git init -q -b main . && git -c user.name=t -c user.email=t@t add -A && "
        "git -c user.name=t -c user.email=t@t commit -qm base && git tag base", cwd=d)
     open(f"{d}/FIXED", "w").close()
@@ -350,6 +356,59 @@ tests:
         r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], capture_output=True, text=True, env=ENV,
                            input="name: pbad\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix, targets: fake_gtest}}" + one)
         check(r.returncode != 0 and "targets" in r.stderr, "targets must be a list")
+        print("crimson: a crimson build, crimson OSDs in a vstart test, teardown and crash checks that see crimson-osd")
+        cq("submit", "-", inp="name: pcrim\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix, flavour: crimson, "
+                              "cmake_args: ['-DTOYFLAG=on']}}\ntests:\n"
+                              "  osd: {kind: shell, build: b, cmd: 'test -x $CEPH_BIN/crimson-osd'}\n"
+                              "  cache: {kind: shell, build: b, cmd: \"grep -q '^WITH_CRIMSON_SPDK:[A-Z]*=OFF' CMakeCache.txt && "
+                              "grep -q '^TOYFLAG:[A-Z]*=on' CMakeCache.txt\"}\n")
+        t = wait_done("pcrim")
+        check(t["osd"]["status"] == "passed", f"flavour crimson builds with WITH_CRIMSON=ON ({t['osd']['status']})")
+        check(t["cache"]["status"] == "passed",
+              f"no spdk/dpdk checkout: WITH_CRIMSON_SPDK=OFF; a build's cmake_args reach cmake ({t['cache']['status']})")
+        r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], capture_output=True, text=True, env=ENV,
+                           input="name: pcrimvs\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                                 "  vs: {kind: vstart, build: b, crimson: true, objectstore: cyanstore, retries: 0, "
+                                 "workloads: [{type: shell, cmd: 'true'}]}\n")
+        check(r.returncode == 0, f"a vstart test takes crimson and objectstore ({r.stderr.strip()[:100]})")
+        if r.returncode == 0:
+            wait_done("pcrimvs")
+        vlog = subprocess.run([*CQ, "--name", NAME, "logs", "pcrimvs", "vs"], capture_output=True, text=True, env=ENV).stdout
+        m = re.search(r"toy vstart: (.*)", vlog)
+        va = m.group(1).split() if m else []
+        check(all(a in va for a in ("--crimson", "--cyanstore", "--no-restart", "--redirect-output"))
+              and "--crimson-smp" in va and va[va.index("--crimson-smp") + 1] == "1",
+              f"crimson: true, objectstore: cyanstore reach vstart.sh ({m.group(1) if m else 'no toy vstart line'})")
+        for bad, why in (("crimson: yes-please", "crimson"), ("objectstore: filestorez", "objectstore")):
+            r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], capture_output=True, text=True, env=ENV,
+                               input="name: pcrimbad\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\n"
+                                     f"tests: {{v: {{kind: vstart, build: b, {bad}, workloads: [{{type: shell, cmd: 'true'}}]}}}}\n")
+            check(r.returncode != 0 and why in r.stderr and "unknown keys" not in r.stderr, f"a bad {why} value is refused ({r.stderr.strip()[:100]})")
+        sys.path.insert(0, REPO)
+        from cq import executor
+        D = os.path.join(work, "crimson-cluster")
+        os.makedirs(os.path.join(D, "out"))
+        # a process that looks like a crimson OSD of the cluster in D
+        proc = subprocess.Popen(["perl", "-e", "$0 = shift; sleep 60", f"crimson-osd -i 0 -c {D}/ceph.conf"])
+        time.sleep(1)
+        got = executor.cluster_check(D, 1, set())
+        check(got == "", f"the crash check counts crimson-osd processes ({got!r})")
+        with open(os.path.join(D, "out", "osd.0.log"), "w") as f:
+            f.write("ERROR 2026-11-30 crimson: ../src/osd/ECBackend.cc:12 : In function 'void handle_sub_write()', "
+                    "ceph_assert(data_features == other.data_features)\nAborting on shard 0.\n")
+        got = executor.cluster_check(D, 1, set())
+        check("assert" in got, f"the crash check sees a crimson assert ({got!r})")
+
+        class _St:
+            def say(self, m):
+                pass
+        executor.stop_cluster(_St(), D)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        check(proc.poll() is not None, "teardown stops the cluster's crimson-osd")
+        proc.kill()
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)
