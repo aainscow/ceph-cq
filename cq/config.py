@@ -29,6 +29,8 @@ DEFAULTS = {
     "upgrade_check_minutes": 30,      # check the source this often; never a downgrade
     "wake": {"enabled": False},       # nudge chats with unread messages: {enabled, model, after_s, interval_s}
     "prompts_dir": None,              # the guides cq serves; default: the install's prompts/
+    "local_prompts": None,            # this host's additions: <dir>/primer.md, guide-<topic>.md are appended to
+                                      # that guide under "On this host" (site-specific trees, policy, pitfalls)
     "kvm": None,                      # the KVM rig: {harness, setup, harness_base}; kind: kvm (root, sudo users only)
     "known_failures": [],             # [{test: <regex>, why: <reason>, tree: <optional>}]: failed -> known-fail
     "peer_review_hours": 2,           # a peer review that isn't answered in this long lets the plan run
