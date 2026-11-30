@@ -2030,6 +2030,37 @@ class Broker:
             seen.add(top)
             out.append({"kind": "build", "id": b["id"], "path": top, "owner": f"{b['cname']}", "uid": b["uid"], "plan_id": b["plan_id"], "tree": b["tree"],
                         "sha": b["sha"], "repo": self.mirror_path(b)})
+        return self.orphan_builds(seen) + out
+
+    def orphan_builds(self, seen):
+        """Build dirs no build row points at: a rebuild onto another commit, or an older cq, left them. Pure waste,
+        so they come first. Kernel dirs belong to the rig; a dir younger than ten minutes is left alone."""
+        out = []
+        bases = [(os.path.join(self.site.root, "shared", "builds"), None)]
+        users = os.path.join(self.site.root, "users")
+        for u in (os.listdir(users) if os.path.isdir(users) else []):
+            if u.isdigit():
+                bases.append((self.site.builds_dir(int(u)), int(u)))
+        for base, uid in bases:
+            try:
+                names = os.listdir(base)
+            except OSError:
+                continue
+            for n in sorted(names):
+                m = re.fullmatch(r"(.+)-([0-9a-f]{12})-([^/]+)", n)
+                top = os.path.join(base, n)
+                if not m or n.startswith("kernel-") or top in seen or not os.path.isdir(top):
+                    continue
+                if self.db.one("SELECT id FROM builds WHERE path=? OR path LIKE ?", top, top + "/%"):
+                    continue
+                try:
+                    if now() - os.stat(top).st_mtime < float(os.environ.get("CQ_ORPHAN_AGE", 600)):
+                        continue
+                except OSError:
+                    continue
+                repo = os.path.join(os.path.dirname(base), "repos", f"{m.group(1)}.git")
+                out.append({"kind": "build", "id": None, "path": top, "owner": "no build (left by a rebuild)",
+                            "uid": uid, "plan_id": None, "tree": m.group(1), "sha": m.group(2), "repo": repo})
         return out
 
     def cleanable_logs(self, req):
@@ -2067,6 +2098,10 @@ class Broker:
                 subprocess.run(["git", "-c", "safe.directory=*", "-C", it["repo"], "worktree", "remove", "--force",
                                 src], capture_output=True)
             shutil.rmtree(it["path"], ignore_errors=True)
+            if it.get("repo") and os.path.isdir(os.path.join(it["repo"], "worktrees")):
+                # the records of worktree checkouts (older cq) whose dirs are now gone: GBs of submodule repos each
+                subprocess.run(["git", "-c", "safe.directory=*", "-C", it["repo"], "worktree", "prune"],
+                               capture_output=True)
             self.db.x("UPDATE builds SET deleted=1, status='pending' WHERE path LIKE ? AND status!='building'",
                       it["path"] + "/%")
         else:

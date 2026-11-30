@@ -133,7 +133,7 @@ def main():
     os.makedirs(os.path.join(work, "local-prompts"))
     with open(os.path.join(work, "local-prompts", "guide-areas.md"), "w") as f:
         f.write("LOCAL TREE NOTE: the downstream tree here uses GCC 11.\n")
-    ENV = dict(os.environ, CQ_SITE=site)
+    ENV = dict(os.environ, CQ_SITE=site, CQ_ORPHAN_AGE="0")   # a build dir a rebuild just left is cleanable at once
     broker = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
                               stdout=open(os.path.join(work, "broker.log"), "w"), stderr=subprocess.STDOUT)
     try:
