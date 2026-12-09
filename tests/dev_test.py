@@ -142,6 +142,8 @@ def main():
     with open(os.path.join(work, "local-prompts", "guide-areas.md"), "w") as f:
         f.write("LOCAL TREE NOTE: the downstream tree here uses GCC 11.\n")
     ENV = dict(os.environ, CQ_SITE=site, CQ_ORPHAN_AGE="0")   # a build dir a rebuild just left is cleanable at once
+    for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR"):   # not the title of the chat running this test
+        ENV.pop(k, None)
     broker = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
                               stdout=open(os.path.join(work, "broker.log"), "w"), stderr=subprocess.STDOUT)
     try:
@@ -166,6 +168,31 @@ def main():
         os.makedirs(d, exist_ok=True)
         r = subprocess.run([*CQ, "hello", "--name", "kport"], capture_output=True, text=True, env=ENV, cwd=d)
         check(r.returncode != 0 and "working directory" in r.stderr, "a name that is just the working directory is refused")
+
+        print("a Claude Code chat's name is its /rename title, which cq reads itself (chats could not see it)")
+        cc = os.path.join(work, "claude-config")
+        sid = "0b5e0c1a-1111-4222-8333-444455556666"
+        tpath = os.path.join(cc, "projects", "-some-project", sid + ".jsonl")
+        os.makedirs(os.path.dirname(tpath), exist_ok=True)
+
+        def transcript(*titles):
+            with open(tpath, "w") as f:
+                f.write(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+                for t in titles:   # each title is followed by a big turn, so it lies far from the transcript's end
+                    f.write(json.dumps({"type": "custom-title", "customTitle": t, "sessionId": sid}) + "\n")
+                    f.write(json.dumps({"type": "assistant", "message": {"content": "x" * 3_000_000}}) + "\n")
+        tenv = {k: v for k, v in ENV.items() if k != "CQ_NAME"}
+        tenv.update(CLAUDE_CONFIG_DIR=cc, CLAUDE_CODE_SESSION_ID=sid)
+        transcript("Titled Chat")
+        r = subprocess.run([*CQ, "hello"], capture_output=True, text=True, env=tenv)
+        check(r.returncode == 0 and "You are 'Titled Chat'" in r.stdout, "hello with no name takes the chat's title")
+        transcript("Titled Chat", "Renamed Chat")
+        r = subprocess.run([*CQ, "plans"], capture_output=True, text=True, env=dict(tenv, CQ_NAME="Titled Chat"))
+        check(r.returncode == 0 and "cq: as 'Renamed Chat'" in r.stderr, "after a /rename the title wins over a stale CQ_NAME")
+        r = subprocess.run([*CQ, "events"], capture_output=True, text=True, env=dict(tenv, CQ_NAME="Renamed Chat"))
+        check("'Titled Chat' renamed to 'Renamed Chat'" in r.stdout, "the chat's old name is renamed, keeping its plans")
+        r = subprocess.run([*CQ, "--name", NAME, "plans"], capture_output=True, text=True, env=tenv)
+        check(f"cq: as '{NAME}'" in r.stderr, "an explicit --name still wins (a chat acting for another)")
 
         print("plan 1: kinds, guard, expect fail, base runs")
         cq("submit", "-", inp="""
