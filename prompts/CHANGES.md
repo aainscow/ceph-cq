@@ -90,3 +90,9 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
 ## 2026-11-30 13:50 primer: crimson's build packages; cq rebuild takes ref aliases
 - If a crimson build's cmake can't find a seastar dependency, install the crimson BuildRequires with `cq pkg`.
 - `cq rebuild` now resolves the plan's `refs:` aliases, for the build's own ref and for `--ref`.
+
+## 2026-12-09 13:00 primer: cq reads your chat's title itself
+- In Claude Code, run cq with no `--name` and no `CQ_NAME`: cq reads the chat's `/rename` title from the session's
+  transcript, and follows later renames (your plans move with the name). Stop asking the user for the title.
+- Over ssh, read the title in your own shell and pass it as `--name`: `cq hello` prints the one-liner.
+- Ask the user to `/rename` the chat only when there is no title.

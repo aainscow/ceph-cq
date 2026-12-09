@@ -55,6 +55,80 @@ def out(a, obj, text=None):
         print(text)
 
 
+def chat_title():
+    """This Claude Code chat's title (/rename), or None. Claude Code keeps it in the session's transcript as
+    {"type":"custom-title","customTitle":...} lines, re-written now and then; the last one is current."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    if not re.fullmatch(r"[0-9A-Za-z_-]{8,64}", sid):
+        return None
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    for path in glob.glob(os.path.join(glob.escape(base), "projects", "*", sid + ".jsonl")):
+        try:
+            t = last_title(path)
+        except OSError:
+            continue
+        if t:
+            return t
+    return None
+
+
+def last_title(path, chunk=1 << 20):
+    """The last custom-title in a transcript, read backwards from its end (transcripts grow to hundreds of MB)."""
+    key = re.compile(rb'"type"\s*:\s*"custom-title"')
+    with open(path, "rb") as f:
+        end = f.seek(0, 2)
+        carry = b""                       # the start of a line cut by the previous (later) chunk
+        while end > 0:
+            start = max(0, end - chunk)
+            f.seek(start)
+            buf = f.read(end - start) + carry
+            cut = buf.find(b"\n") + 1 if start > 0 else 0     # buf[:cut] may be part of a longer line
+            if start > 0 and not cut:                      # all of buf is inside one long line: read on, faster
+                carry, end, chunk = buf, start, chunk * 2
+                continue
+            m = None
+            for m in key.finditer(buf, cut):
+                pass
+            i = m.start() if m else -1
+            if i >= 0:
+                lo = buf.rfind(b"\n", 0, i) + 1
+                hi = buf.find(b"\n", i)
+                try:
+                    return (json.loads(buf[lo:hi if hi >= 0 else len(buf)]).get("customTitle") or "").strip() or None
+                except ValueError:
+                    return None
+            carry = buf[:cut] if cut else buf
+            end = start
+    return None
+
+
+# For a chat that runs cq over ssh: cq can't see its transcript, so the chat reads its title in its own shell.
+TITLE_SH = ("$(grep -oh '\"customTitle\":\"[^\"]*\"' \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}\"/projects/*/"
+            "\"$CLAUDE_CODE_SESSION_ID\".jsonl | tail -1 | cut -d'\"' -f4)")
+
+
+def resolve_name(site, a):
+    """Who this command runs as. An explicit --name wins (a chat may act for another). Otherwise the chat's title,
+    when cq can read it, wins over CQ_NAME: a CQ_NAME that differs is the chat's name before a /rename, so the chat
+    is renamed to its title (the broker renames only when the title is not already a chat)."""
+    if a.name:
+        return a.name
+    env, title = os.environ.get("CQ_NAME"), chat_title()
+    if not title:
+        return env
+    if env and env != title and a.fn is not cmd_hello:
+        print(f"cq: this chat's title is {title!r}: running as that, not CQ_NAME={env!r} (export CQ_NAME={title!r})",
+              file=sys.stderr)
+        try:
+            call(site, "hello", name=title, was=env, from_title=True, cwd_base=os.path.basename(os.getcwd()))
+        except SystemExit:
+            pass
+    if a.fn is cmd_hello and not a.was and env and env != title:
+        a.was = env
+    a.from_title = True
+    return title
+
+
 def name_of(a):
     n = a.name or os.environ.get("CQ_NAME")
     if not n:
@@ -72,7 +146,8 @@ def read_spec(path):
 
 # ---------------------------------------------------------------- commands
 def cmd_hello(site, a):
-    r = call(site, "hello", name=a.name, was=a.was, role=a.role, cwd_base=os.path.basename(os.getcwd()))
+    r = call(site, "hello", name=a.name, was=a.was, role=a.role, from_title=getattr(a, "from_title", False),
+             cwd_base=os.path.basename(os.getcwd()))
     if a.json:
         return out(a, r)
     c = r["client"]
@@ -83,13 +158,14 @@ def cmd_hello(site, a):
           f"go to when something needs them. A name they don't recognise makes your work anonymous to them.\n"
           f"- YOUR NAME IS YOUR CHAT'S TITLE, used verbatim, e.g. \"KERNEL\" or \"batch10 backports\". Not your "
           f"working directory, project, host, or a handle you made up.\n"
-          f"- Where to find it, in Claude Code: when the user names the chat (/rename), a system line appears in your "
-          f"conversation: The user named this session \"<title>\". The quoted text is your name.\n"
-          f"- If you have no such line, the chat has no title yet. Stop and ask the user to name it (/rename <title>). "
-          f"Ask it as its own short question, not at the end of a report where it gets missed. Don't make a name up: "
-          f"cq refuses to run plans under a placeholder name.\n"
-          f"- Then, and whenever a later \"The user named this session\" line appears, before anything else: "
-          f"cq hello --name \"<the title>\" --was \"{c['name']}\"\n")
+          + (f"- In Claude Code cq reads the title itself (the chat's /rename name), so run cq with no --name and "
+             f"no CQ_NAME; it found {c['name']!r}. A later /rename is picked up, and your plans move with it.\n"
+             if getattr(a, "from_title", False) else
+             f"- In Claude Code on this host, cq reads the title itself when you run cq with no --name. Over ssh it "
+             f"can't (your transcript is on your machine): read it in your own shell and pass it on every command, "
+             f"e.g. ssh {socket.gethostname()} cq --name \"{TITLE_SH}\" hello. "
+             f"If that prints no name, the chat has no title yet: ask the user, as its own short question, to name it "
+             f"(/rename <title>). Don't make a name up: cq refuses to run plans under a placeholder name.\n"))
     v = r.get("version") or {}
     print(f"cq {v.get('short', '?')} ({time.strftime('%Y-%m-%d', time.gmtime(v.get('time', 0)))}). Mode: {r['mode']}. Trees: " + ", ".join(f"{k} ({v['toolchain']}{', external' if v['external'] else ''})"
                                                    for k, v in r["site"]["trees"].items()))
@@ -111,6 +187,7 @@ def cmd_hello(site, a):
                 "`upstream/<branch>`, and the release tags. (The --receive-pack part is needed because the repo is "
                 "shared: git refuses repos owned by someone else otherwise.)\n")
     print(primer.replace("<NAME>", c["name"]) + push)
+    nm = "" if getattr(a, "from_title", False) else f'--name "{c["name"]}" '   # a titled chat needs no --name
     print(f"""
 ## Stay reachable (do this now)
 
@@ -118,11 +195,11 @@ Other chats, the tester, and cq itself message you through cq: replies to your f
 questions about your plans. Nothing reaches you unless you listen. Keep one waiter running in the background, and
 start a new one each time it returns:
 
-    cq --name "{c['name']}" msg-wait --timeout 3600
+    cq {nm}msg-wait --timeout 3600
 
 - In Claude Code, run it with run_in_background: true. You are notified when it exits: on a message, when one
   of your plans finishes, or at the timeout. Then read it (cq msg inbox, cq show <plan>) and arm it again.
-- Over ssh: `ssh {socket.gethostname()} cq --name "{c['name']}" msg-wait --timeout 3600`, in the background.
+- Over ssh: `ssh {socket.gethostname()} cq --name "{TITLE_SH}" msg-wait --timeout 3600`, in the background.
 - Every cq command also tells you about unread messages, but only while you are using cq.""")
     try:
         ver = subprocess.run(["git", "-c", "safe.directory=*", "-C", os.path.dirname(HERE), "log", "-1",
@@ -130,7 +207,7 @@ start a new one each time it returns:
     except OSError:
         ver = ""
     print(f"\n(cq {ver or 'version unknown'}; run hello again before each session: the guides change.)\n"
-          f"Remember: you are {c['name']!r} on this host's cq; start with `cq hello --name \"{c['name']}\"`.")
+          f"Remember: you are {c['name']!r} on this host's cq; start with `cq {nm}hello`.")
 
 
 def cmd_submit(site, a):
@@ -774,7 +851,9 @@ def main(argv=None):
     for k in ("name", "json"):
         if not hasattr(a, k):
             setattr(a, k, None if k == "name" else False)
-    a.fn(Site(), a)
+    site = Site()
+    a.name = resolve_name(site, a)
+    a.fn(site, a)
 
 
 if __name__ == "__main__":

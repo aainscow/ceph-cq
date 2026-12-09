@@ -321,7 +321,8 @@ class Broker:
     def op_hello(self, uid, req):
         name = (req.get("name") or "").strip()
         cwdb = (req.get("cwd_base") or "").strip()
-        if name and (name == cwdb or name == socket.gethostname().split(".")[0]) and not req.get("was"):
+        if name and (name == cwdb or name == socket.gethostname().split(".")[0]) and not req.get("was") \
+                and not req.get("from_title"):          # the chat's own title (cq read it) is its name, whatever it is
             raise ValueError(f"{name!r} is your working directory (or this host), not your chat's name. The name is for "
                              "the human: it is how they tell which of their chats your plans, messages and requests "
                              "come from. Use the title they see for this chat in their Claude app (in Claude Code: the "

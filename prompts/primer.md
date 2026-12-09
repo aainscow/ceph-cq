@@ -17,13 +17,14 @@ cover which code), `cq guide debug`, `cq guide pitfalls` (this host's traps).
 
 ## Start
 
-Pass your name on every command, or `export CQ_NAME="<NAME>"` in the shell that runs cq. Your name is for the human:
+You are `<NAME>` to cq. Your name is for the human:
 it is how they tell which of their chats each plan, message and request came from.
-- **Your name is the chat's title, verbatim.** In Claude Code, naming a chat (`/rename`) adds a system line,
-  `The user named this session "<title>"`: the quoted text is the name.
-- **No such line means no title yet.** Ask the user to name the chat, as its own short question. cq refuses plans
-  under a placeholder name.
-- **On a rename,** run `cq hello --name "<new>" --was "<old>"` first.
+- **Your name is the chat's title, verbatim.** In Claude Code cq reads it itself (the `/rename` name, from the
+  session's transcript): run cq with no `--name` and no `CQ_NAME`, and a later rename is picked up on its own.
+- **cq found no title** (hello says so) means the chat has none yet. Ask the user to name it (`/rename`), as its
+  own short question. cq refuses plans under a placeholder name.
+- **Over ssh** cq can't see your transcript: read the title in your own shell and pass it as `--name` on every
+  command (`cq hello` prints the one-liner). On a rename, run `cq hello --name "<new>" --was "<old>"` first.
 
     cq submit plan.yaml                 # or: cq submit - < plan.yaml
     cq show <plan> -v                   # statuses, history (+ x . > s per attempt), where each failure failed
