@@ -107,6 +107,14 @@ TITLE_SH = ("$(grep -oh '\"customTitle\":\"[^\"]*\"' \"${CLAUDE_CONFIG_DIR:-$HOM
             "\"$CLAUDE_CODE_SESSION_ID\".jsonl | tail -1 | cut -d'\"' -f4)")
 
 
+NO_NAME = ("found no name for this chat. Your name is the chat's title (in Claude Code: its /rename name).\n"
+           "- On this host cq reads the title itself, so this chat has none yet: ask the user, as its own short "
+           "question, to name it (/rename <title>), then run cq hello again.\n"
+           "- Over ssh cq can't see your transcript: read the title in your own shell and pass it on every command:\n"
+           f"    ssh <this host> cq --name \"{TITLE_SH}\" hello\n"
+           "  If that passes an empty name, the chat has no title yet: ask the user to /rename it.")
+
+
 def resolve_name(site, a):
     """Who this command runs as. An explicit --name wins (a chat may act for another). Otherwise the chat's title,
     when cq can read it, wins over CQ_NAME: a CQ_NAME that differs is the chat's name before a /rename, so the chat
@@ -115,6 +123,8 @@ def resolve_name(site, a):
         return a.name
     env, title = os.environ.get("CQ_NAME"), chat_title()
     if not title:
+        if not env and a.fn is cmd_hello:
+            die(NO_NAME)
         return env
     if env and env != title and a.fn is not cmd_hello:
         print(f"cq: this chat's title is {title!r}: running as that, not CQ_NAME={env!r} (export CQ_NAME={title!r})",
@@ -132,7 +142,7 @@ def resolve_name(site, a):
 def name_of(a):
     n = a.name or os.environ.get("CQ_NAME")
     if not n:
-        die('say who you are: --name "<your chat\'s name>" (or CQ_NAME); run cq hello first')
+        die(NO_NAME)
     return n
 
 
