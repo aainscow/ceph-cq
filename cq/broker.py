@@ -822,7 +822,7 @@ class Broker:
         what = req.get("what")
         dry = bool(req.get("dry_run"))
         if what == "builds":
-            items = self.cleanable_builds()
+            items = self.cleanable_builds(req)
         elif what == "logs":
             items = self.cleanable_logs(req)
         else:
@@ -2006,7 +2006,11 @@ class Broker:
         return self.db.one("SELECT count(*) n FROM attempts WHERE build_id=? AND status IN ('queued','running','starting')",
                            bid)["n"] + self.db.one("SELECT count(*) n FROM builds WHERE id=? AND status='building'", bid)["n"]
 
-    def cleanable_builds(self):
+    def cleanable_builds(self, req=None):
+        """Builds nothing needs. A user's filters (cq clean builds --plan/--user/--status/--older-than/--bigger-than)
+        narrow the list as they do for logs; --plan and --user match any live plan sharing the build's dir, and the
+        owner names every chat sharing it, so a chat freeing its own build sees who else used it."""
+        req = req or {}
         out = []
         seen = set()
         for b in self.db.q("SELECT b.*, c.name cname FROM builds b JOIN plans p ON b.plan_id=p.id JOIN clients c ON "
@@ -2029,9 +2033,28 @@ class Broker:
             if top in seen:
                 continue
             seen.add(top)
-            out.append({"kind": "build", "id": b["id"], "path": top, "owner": f"{b['cname']}", "uid": b["uid"], "plan_id": b["plan_id"], "tree": b["tree"],
+            users = self.db.q("SELECT DISTINCT c.name cname, c.user cuser, p.name pname FROM builds o JOIN plans p ON "
+                              "o.plan_id=p.id JOIN clients c ON p.client_id=c.id WHERE o.deleted=0 AND (o.id=? OR o.path=?) "
+                              "ORDER BY o.id", b["id"], b["path"])
+            if req.get("plan") and req["plan"] not in {u["pname"] for u in users}:
+                continue
+            if req.get("user") and req["user"] not in {u["cuser"] for u in users}:
+                continue
+            if req.get("status") and b["status"] != req["status"]:
+                continue
+            if req.get("older_than_h") and (b["built"] or 0) > now() - float(req["older_than_h"]) * 3600:
+                continue
+            if req.get("bigger_than_mb") and du(top) < float(req["bigger_than_mb"]) * 2**20:
+                continue
+            owner = ", ".join(dict.fromkeys(u["cname"] for u in users)) or b["cname"]
+            out.append({"kind": "build", "id": b["id"], "path": top, "owner": owner, "uid": b["uid"], "plan_id": b["plan_id"], "tree": b["tree"],
                         "sha": b["sha"], "repo": self.mirror_path(b)})
-        return self.orphan_builds(seen) + out
+        orphans = [] if req.get("plan") or req.get("user") or req.get("status") else self.orphan_builds(seen)
+        if req.get("older_than_h"):
+            orphans = [o for o in orphans if mtime(o["path"]) < now() - float(req["older_than_h"]) * 3600]
+        if req.get("bigger_than_mb"):
+            orphans = [o for o in orphans if du(o["path"]) >= float(req["bigger_than_mb"]) * 2**20]
+        return orphans + out
 
     def orphan_builds(self, seen):
         """Build dirs no build row points at: a rebuild onto another commit, or an older cq, left them. Pure waste,
@@ -2140,6 +2163,13 @@ class Broker:
             self.db.event("host", f"disk below the floor ({self.site['min_free_gb']} GB) and only logs still in use "
                           f"are left (active plans, failures under {keep_h:g} h): free space outside cq, or "
                           f"`cq clean logs` what you have read")
+
+
+def mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return now()
 
 
 def du(path):
