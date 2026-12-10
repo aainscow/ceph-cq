@@ -614,6 +614,12 @@ tests:
         r = json.loads(cq("--json", "clean", "builds", "--dry-run"))
         check(all("toy-" + plan("p3")["builds"][0]["sha"][:12] not in i["path"] for i in r["items"]),
               "a build a running test needs is not cleanable")
+        # chats free their own builds with --plan, so the filters must apply to builds as they do to logs
+        some = [i for i in r["items"] if i["what"] == "build"]
+        nosuch = json.loads(cq("--json", "clean", "builds", "--dry-run", "--plan", "no-such-plan"))
+        huge = json.loads(cq("--json", "clean", "builds", "--dry-run", "--bigger-than", str(10**9)))
+        check(some and not nosuch["items"] and not huge["items"],
+              "clean builds honours --plan and --bigger-than (it listed every build)")
         cq("cancel", "p3")
         t = wait_done("p3", 30)
         check(t["long"]["status"] == "cancelled", "cancel stops a running test")
