@@ -486,6 +486,16 @@ tests:
         time.sleep(1)
         got = executor.cluster_check(D, 1, set())
         check(got == "", f"the crash check counts crimson-osd processes ({got!r})")
+        # vstart runs a crimson OSD under a ceph-run shell wrapper whose command line names the OSD too, and a
+        # --mkfs run of the next OSD can overlap: neither is an OSD of the cluster (it read 6/3: msg 174)
+        extra = [subprocess.Popen(["perl", "-e", "$0 = shift; sleep 60", c]) for c in (
+            f"/bin/sh /x/src/ceph-run --no-restart /x/build/bin/crimson-osd -i 0 -c {D}/ceph.conf -f",
+            f"/x/build/bin/crimson-osd -i 1 -c {D}/ceph.conf --mkfs --key AQ== --osd-uuid u")]
+        time.sleep(1)
+        got = executor.cluster_check(D, 1, set())
+        for x in extra:
+            x.kill()
+        check(got == "", f"the crash check counts only OSD daemons, not ceph-run wrappers or --mkfs runs ({got!r})")
         with open(os.path.join(D, "out", "osd.0.log"), "w") as f:
             f.write("ERROR 2026-11-30 crimson: ../src/osd/ECBackend.cc:12 : In function 'void handle_sub_write()', "
                     "ceph_assert(data_features == other.data_features)\nAborting on shard 0.\n")
