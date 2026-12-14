@@ -832,7 +832,11 @@ def cluster_check(D, nosd, seen):
     """A crash since the last check: OSD processes missing, or a log newly showing an assert or a signal."""
     import glob
     pat = rf"(ceph|crimson)-osd .*-c {re.escape(D)}/ceph\.conf"
-    up = len(subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", pat], capture_output=True, text=True).stdout.split())
+    out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-af", pat], capture_output=True, text=True).stdout
+    # only the daemons themselves: not the ceph-run shell wrapper vstart runs a crimson OSD under (its command line
+    # names the OSD too), nor a --mkfs run of the next OSD
+    up = sum(1 for l in out.splitlines() if len(l.split()) > 1 and
+             re.fullmatch(r"(ceph|crimson)-osd", os.path.basename(l.split()[1])) and "--mkfs" not in l.split())
     asserts = []
     for p in glob.glob(os.path.join(D, "out", "*.log")):
         b = os.path.basename(p)
