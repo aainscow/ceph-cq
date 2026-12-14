@@ -228,6 +228,18 @@ tests:
               "expect: fail + script_from: the new test fails on base code")
         check(t["bad"]["verdict"] == "same-on-base" and "bad@base" in t, "a failure gets an automatic base run and verdict")
         check(t["bug"]["status"] == "failed", "ctest failure counted")
+        # a build that only supplies scripts (script_from) and that no test runs on must still be built (msg 184: it
+        # stayed pending for an hour and its tests never ran)
+        cq("submit", "-", inp="name: pscr\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}, base: {tree: toy, ref: base}}\n"
+                              "tests: {repro: {kind: standalone, build: base, script_from: b, script: misc/newtest.sh, "
+                              "expect: fail}}\n")
+        for _ in range(90):
+            if plan("pscr")["state"] == "done":
+                break
+            time.sleep(1)
+        ps = plan("pscr")
+        check(ps["state"] == "done", "a build only scripts come from (script_from) is built, and its test runs "
+              f"({ps['state']}; builds {[(b['name'], b['status']) for b in ps['builds']]})")
 
         print("plan 2: flaky, ports, alone, rebuild")
         cq("submit", "-", inp="""
