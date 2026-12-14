@@ -58,6 +58,7 @@ def make_toy(d):
     os.makedirs(f"{d}/qa/standalone/misc")
     os.makedirs(f"{d}/qa/standalone/conc")
     os.makedirs(f"{d}/qa/standalone/cwd")
+    os.makedirs(f"{d}/qa/standalone/wrap")
     os.makedirs(f"{d}/src")
     files = {
         "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
@@ -106,6 +107,9 @@ int main(int c, char **v) {
         "qa/standalone/conc/fast.sh": '#!/bin/bash\nmkdir -p td/fast\nsleep 2\n',
         # a script that leaves plain files in its cwd (mon-stretch-fail-recovery leaves crushmap*)
         "qa/standalone/cwd/litter.sh": '#!/bin/bash\necho map > crushmap && echo txt > crushmap.txt\n',
+        # a wrapper that runs a sibling script, whose fixed port is in the sibling only (msg 189)
+        "qa/standalone/wrap/inner.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7998"\nsleep 3\n',
+        "qa/standalone/wrap/outer.sh": '#!/bin/bash\nexec bash "$(dirname "$0")/inner.sh" "$@"\n',
         "qa/standalone/misc/bug.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\n'
                                      'TEST_bug() { test -f $CEPH_ROOT/FIXED || return 1; }\nTEST_bug\n',
     }
@@ -260,6 +264,13 @@ tests:
         check(t["flaky"]["status"] == "flaky", "pass and fail on one commit: flaky")
         a, b = t["sa-a"]["attempts"][-1], t["sa-b"]["attempts"][-1]
         check(a["ended"] <= b["started"] or b["ended"] <= a["started"], "scripts sharing a hard-coded port never overlap")
+        cq("submit", "-", inp="name: pwrap\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              "  w-in:  {kind: standalone, build: b, script: wrap/inner.sh}\n"
+                              "  w-out: {kind: standalone, build: b, script: wrap/outer.sh}\n")
+        tw = wait_done("pwrap")
+        a, b = tw["w-in"]["attempts"][-1], tw["w-out"]["attempts"][-1]
+        check(a["ended"] <= b["started"] or b["ended"] <= a["started"],
+              "a wrapper that runs a sibling script never overlaps the sibling's fixed port")
         tm, sl = t["timing"]["attempts"][0], t["slow"]["attempts"][0]
         check(tm["started"] >= sl["ended"] or tm["ended"] <= sl["started"], "an alone test runs with the host to itself")
         cq("rebuild", "p2", "base", "--ref", "fix")
