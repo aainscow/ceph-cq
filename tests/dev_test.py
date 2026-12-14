@@ -580,6 +580,15 @@ tests:
         cq("msg", "send", "--to", PEER, "--subject", "hi", "please look at prev")
         r = peer("msg", "inbox")
         check("please look at prev" in r.stdout, "a chat's message reaches another chat")
+        # the thread of a message, by its number as typed (cq msg thread N) or with --id; without one, a clear refusal
+        # (it raised a TypeError in the broker)
+        mid = json.loads(peer("--json", "msg", "inbox", "--all").stdout)["messages"][-1]["id"]
+        th = peer("msg", "thread", str(mid))
+        bare = peer("msg", "thread")
+        check(th.returncode == 0 and "please look at prev" in th.stdout and bare.returncode != 0
+              and "message" in bare.stderr and "Traceback" not in bare.stderr + th.stderr,
+              f"cq msg thread N shows the thread; without N it says what is missing ({th.stderr.strip()[:80]!r}, "
+              f"{bare.stderr.strip()[:80]!r})")
         cq("submit", "-", inp=f"""
 name: ppeer
 goal: a plan that another chat must approve before it runs
