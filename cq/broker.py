@@ -1977,6 +1977,11 @@ class Broker:
             known = self.known_failure(t, res)
             if known:
                 st, summary = "known-fail", f"{summary}; known: {known}"
+        if t["expect"] == "fail" and st == "failed" and res.get("rc") in (126, 127):
+            # the shell could not run a command (126: not executable, 127: not found): a script that never ran is no
+            # evidence of the failure it was meant to show
+            st, summary = "error", (f"did not run as expected to fail: rc={res['rc']} "
+                                    f"(command {'not executable' if res['rc'] == 126 else 'not found'}): {summary}")
         if t["expect"] == "fail" and st in ("passed", "failed"):
             st, summary = ("passed", f"failed as expected: {summary}") if st == "failed" else (
                 "failed", f"expected to fail, but passed: {summary}")
