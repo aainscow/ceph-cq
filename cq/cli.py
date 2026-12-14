@@ -566,7 +566,10 @@ def cmd_msg(site, a):
         r = call(site, "msg_send", name=name_of(a), to=a.to, subject=a.subject, body=body, re=a.re)
         return out(a, r, f"sent (message {r['id']})")
     if a.action == "thread":
-        r = call(site, "msg_thread", name=name_of(a), id=a.id)
+        mid = a.id if a.id is not None else (a.body[0] if a.body and a.body[0].isdigit() else None)
+        if mid is None:
+            raise SystemExit("cq: msg thread needs a message number: cq msg thread N (or --id N)")
+        r = call(site, "msg_thread", name=name_of(a), id=int(mid))
     else:
         r = call(site, "msg_inbox", name=name_of(a), all=a.all, peek=a.peek)
     if a.json:
@@ -732,7 +735,7 @@ def main(argv=None):
     x.add_argument("--to", help="user/name or name")
     x.add_argument("--subject")
     x.add_argument("--re", type=int, help="reply to message N (same thread)")
-    x.add_argument("--id", type=int, help="thread: any message of it")
+    x.add_argument("--id", type=int, help="thread: any message of it (or give its number: cq msg thread N)")
     x.add_argument("--all", action="store_true", help="inbox: read ones too")
     x.add_argument("--peek", action="store_true", help="inbox: don't mark as read")
     x.add_argument("body", nargs="*", help="the text, or - for stdin")

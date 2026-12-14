@@ -567,6 +567,8 @@ class Broker:
 
     def op_msg_thread(self, uid, req):
         me = self.client(uid, req.get("name"))
+        if not str(req.get("id") or "").isdigit():
+            raise ValueError("msg thread needs a message number: cq msg thread N")
         m = self.db.one("SELECT * FROM messages WHERE id=? AND (to_client=? OR from_client=?)", int(req["id"]), me["id"],
                         me["id"])
         if not m:
