@@ -110,6 +110,8 @@ int main(int c, char **v) {
         # a wrapper that runs a sibling script, whose fixed port is in the sibling only (msg 189)
         "qa/standalone/wrap/inner.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7998"\nsleep 3\n',
         "qa/standalone/wrap/outer.sh": '#!/bin/bash\nexec bash "$(dirname "$0")/inner.sh" "$@"\n',
+        # a wrapper whose sibling is missing: the script never runs (rc=127), which is no evidence of anything
+        "qa/standalone/wrap/gone.sh": '#!/bin/bash\nexec "$(dirname "$0")/no-such-script.sh" "$@"\n',
         "qa/standalone/misc/bug.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\n'
                                      'TEST_bug() { test -f $CEPH_ROOT/FIXED || return 1; }\nTEST_bug\n',
     }
@@ -271,6 +273,11 @@ tests:
         a, b = tw["w-in"]["attempts"][-1], tw["w-out"]["attempts"][-1]
         check(a["ended"] <= b["started"] or b["ended"] <= a["started"],
               "a wrapper that runs a sibling script never overlaps the sibling's fixed port")
+        cq("submit", "-", inp="name: pgone\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              "  g: {kind: standalone, build: b, script: wrap/gone.sh, expect: fail}\n")
+        g = wait_done("pgone")["g"]
+        check(g["status"] == "error", "expect: fail does not take a script that never ran (rc=127) as the expected "
+              f"failure ({g['status']}: {g['attempts'][-1]['summary']})")
         tm, sl = t["timing"]["attempts"][0], t["slow"]["attempts"][0]
         check(tm["started"] >= sl["ended"] or tm["ended"] <= sl["started"], "an alone test runs with the host to itself")
         cq("rebuild", "p2", "base", "--ref", "fix")
