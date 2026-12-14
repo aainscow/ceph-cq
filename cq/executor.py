@@ -471,11 +471,14 @@ def cleanup_run_dir(run_dir, td_real):
     if os.path.isdir(run_dir):
         for e in os.listdir(run_dir):
             p = os.path.join(run_dir, e)
-            if os.path.islink(p):
-                os.unlink(p)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)    # dirs a script left in its cwd
             else:
-                shutil.rmtree(p, ignore_errors=True)    # files a script left in its cwd
-        os.rmdir(run_dir)
+                try:
+                    os.unlink(p)                        # links, and files a script left in its cwd
+                except OSError:
+                    pass
+        shutil.rmtree(run_dir, ignore_errors=True)      # never turn a finished run into an error
 
 
 def do_kvm(st):
