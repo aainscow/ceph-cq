@@ -1489,6 +1489,27 @@ class Broker:
                     builds_running += 1
                     per_uid[b["uid"]] = per_uid.get(b["uid"], 0) + 1
             return
+        if spec.get("script_from_build"):
+            # the build the test's scripts come from: no test may run on it, so start it here, as for the test's own
+            sb = self.db.one("SELECT * FROM builds WHERE id=?", spec["script_from_build"])
+            if sb and sb["status"] == "pending" and self.ready_external(sb):
+                sb = self.db.one("SELECT * FROM builds WHERE id=?", sb["id"])
+            if sb and sb["status"] == "failed":
+                self.finish_attempt(a["id"], {"status": "blocked", "summary": f"build {sb['name']} (its scripts) "
+                                              f"failed: {sb['summary'] or ''}"[:200]})
+                return
+            if sb and sb["status"] != "ready":
+                if sb["status"] == "pending" and builds_running < self.site["max_builds"] and \
+                        ("b", sb["id"]) not in self.running:
+                    started = self.start_build(sb)
+                    if started == "floor":
+                        free = shutil.disk_usage(self.site.disk_path).free / 2**30
+                        self.set_waiting(a, f"the disk is below the floor ({free:.0f} GB free, floor "
+                                            f"{self.site['min_free_gb']} GB): build {sb['name']} starts when cq has "
+                                            f"cleaned what no test needs, or someone frees space")
+                    elif started:
+                        per_uid[sb["uid"]] = per_uid.get(sb["uid"], 0) + 1
+                return
         if a["alone"] and self.running:
             return "stop"            # an alone test waits for the host to empty, and nothing jumps it
         busy = self.foreign_users(b)
