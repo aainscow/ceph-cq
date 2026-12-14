@@ -1622,11 +1622,25 @@ class Broker:
                 src = os.path.dirname(sb["path"].rstrip("/"))
         if not src:
             return []
-        try:
-            with open(os.path.join(src, "qa/standalone", spec["script"]), errors="replace") as f:
-                return sorted(set(int(p) for p in re.findall(r"127\.0\.0\.1:(\d{4,5})", f.read())))
-        except OSError:
-            return []
+        # the script's fixed ports, and those of the scripts it names in its own directory (a wrapper that execs or
+        # sources a sibling carries no port of its own); not ceph-helpers.sh, whose examples name ports nobody binds
+        ports, todo, seen = set(), [os.path.join(src, "qa/standalone", spec["script"])], set()
+        while todo and len(seen) < 8:
+            path = os.path.realpath(todo.pop())
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                with open(path, errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            ports.update(int(p) for p in re.findall(r"127\.0\.0\.1:(\d{4,5})", text))
+            for n in set(re.findall(r"[\w.+-]+\.sh\b", text)):
+                sib = os.path.join(os.path.dirname(path), n)
+                if n != "ceph-helpers.sh" and os.path.isfile(sib):
+                    todo.append(sib)
+        return sorted(ports)
 
     def alloc_block(self, key):
         for i in range(self.site["port_blocks"]):
