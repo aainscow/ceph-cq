@@ -129,6 +129,8 @@ int main(int c, char **v) {
     sh("git checkout -q -b broken fix && touch BROKEN && git add BROKEN && git -c user.name=t -c user.email=t@t commit "
        "-qm broken && git checkout -q main", cwd=d)
     # a commit two plans build separately (a cleanup must not delete it under the one still waiting for it)
+    sh("git branch share2 fix && git checkout -q share2 && git -c user.name=t -c user.email=t@t commit -q --allow-empty "
+       "-m share2 && git checkout -q main", cwd=d)
     sh("git branch share fix && git checkout -q share && git -c user.name=t -c user.email=t@t commit -q --allow-empty "
        "-m share && git checkout -q main", cwd=d)
 
@@ -664,6 +666,23 @@ tests:
         huge = json.loads(cq("--json", "clean", "builds", "--dry-run", "--bigger-than", str(10**9)))
         check(some and not nosuch["items"] and not huge["items"],
               "clean builds honours --plan and --bigger-than (it listed every build)")
+        # --plan frees a chat's own builds: not one that another live plan still shares (msg 178: it offered a
+        # base build that an active plan was using, because a finished plan of the same chat had reused it)
+        s2 = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share2}}\n"
+        cq("submit", "-", inp="name: ps2done\n" + s2 + "tests: {x: {kind: shell, build: b, cmd: 'true'}}\n")
+        wait_done("ps2done")
+        cq("submit", "-", inp="name: ps2live\n" + s2 + "tests: {x: {kind: shell, build: b, cmd: 'true'}, "
+                              "hold: {kind: shell, cmd: 'sleep 300'}}\n")
+        for _ in range(240):
+            if {t["name"]: t["status"] for t in plan("ps2live")["tests"]}.get("x") == "passed":
+                break
+            time.sleep(0.25)
+        mine = json.loads(cq("--json", "clean", "builds", "--dry-run", "--plan", "ps2done"))
+        sdir = os.path.dirname(os.path.dirname(plan("ps2done")["builds"][0]["path"]))
+        check(plan("ps2live")["state"] not in ("done", "cancelled") and
+              all(i["path"] != sdir for i in mine["items"]),
+              f"clean builds --plan skips a build another live plan shares ({[i['path'] for i in mine['items']]})")
+        cq("cancel", "ps2live")
         cq("cancel", "p3")
         t = wait_done("p3", 30)
         check(t["long"]["status"] == "cancelled", "cancel stops a running test")
