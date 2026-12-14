@@ -57,6 +57,7 @@ def wait_done(name, timeout=180):
 def make_toy(d):
     os.makedirs(f"{d}/qa/standalone/misc")
     os.makedirs(f"{d}/qa/standalone/conc")
+    os.makedirs(f"{d}/qa/standalone/cwd")
     os.makedirs(f"{d}/src")
     files = {
         "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
@@ -103,6 +104,8 @@ int main(int c, char **v) {
         "qa/standalone/conc/slow.sh": '#!/bin/bash\nmkdir -p td/slow && echo log > td/slow/osd.0.log\nsleep 8\n'
                                       'TEST_dir_kept() { test -f td/slow/osd.0.log || return 1; }\nTEST_dir_kept\n',
         "qa/standalone/conc/fast.sh": '#!/bin/bash\nmkdir -p td/fast\nsleep 2\n',
+        # a script that leaves plain files in its cwd (mon-stretch-fail-recovery leaves crushmap*)
+        "qa/standalone/cwd/litter.sh": '#!/bin/bash\necho map > crushmap && echo txt > crushmap.txt\n',
         "qa/standalone/misc/bug.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\n'
                                      'TEST_bug() { test -f $CEPH_ROOT/FIXED || return 1; }\nTEST_bug\n',
     }
@@ -315,8 +318,11 @@ tests:
   kf:     {kind: ctest, build: base, regex: t_bug}
   leaves: {kind: standalone, build: b, script: misc/leaves.sh, disk: true}
   nob:    {kind: shell, cmd: 'echo no build here; pwd'}
+  litter: {kind: standalone, build: b, script: cwd/litter.sh}
 """)
         t = wait_done("pmisc")
+        check(t["litter"]["status"] == "passed", "a standalone that leaves files in its cwd still passes "
+              f"({t['litter']['status']}: {t['litter']['attempts'][-1].get('summary')})")
         check(t["kf"]["status"] == "known-fail", "a known failure is known-fail, not failed")
         d = t["leaves"]["attempts"][-1]["dir"]
         bdir = [b for b in plan("pmisc")["builds"] if b["name"] == "b"][0]["path"]
