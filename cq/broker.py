@@ -755,17 +755,31 @@ class Broker:
                          p["id"], *([req["test"]] if req.get("test") else []))
         for r in rows:
             self.cancel_attempt(r["id"])
+        stopped = []
         if not req.get("test"):
             self.db.x("UPDATE plans SET state='cancelled' WHERE id=?", p["id"])
+            # and the plan's running builds: with nothing left to wait for them, they would hold the build slot
+            # (max_builds) for an hour or more. Build rows are per plan, so no other plan's test waits on these; a
+            # plan that needs the same commit builds it again when its turn comes.
+            for b in self.db.q("SELECT * FROM builds WHERE plan_id=? AND status='building'", p["id"]):
+                r = self.running.get(("b", b["id"]))
+                if not r:
+                    continue
+                r["cancelled"] = True
+                if r.get("unit"):
+                    subprocess.run(["systemctl", "stop", "--no-block", r["unit"] + ".service"], capture_output=True)
+                if r.get("proc") is not None:
+                    terminate(r["proc"])
+                stopped.append(b["name"])
         try:
             c = self.client(uid, req.get("name"))
             who = f"{c['user']}/{c['name']}"
         except ValueError:
             who = f"uid {uid}"
         what = f"{p['name']}/{req['test']}" if req.get("test") else p["name"]
-        self.db.event("plan", f"{what} cancelled by {who}: {len(rows)} queued or running attempt(s) stopped",
-                      uid=p["uid"], plan_id=p["id"])
-        return {"cancelled": len(rows)}
+        self.db.event("plan", f"{what} cancelled by {who}: {len(rows)} queued or running attempt(s) stopped"
+                      + (f", and build(s) {', '.join(stopped)}" if stopped else ""), uid=p["uid"], plan_id=p["id"])
+        return {"cancelled": len(rows), "builds_stopped": stopped}
 
     def op_attempt(self, uid, req):
         """Where an attempt's files are, for the client to read with its own permissions."""

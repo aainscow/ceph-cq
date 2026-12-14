@@ -295,7 +295,8 @@ def cmd_rebuild(site, a):
 
 def cmd_cancel(site, a):
     r = call(site, "cancel", name=name_of(a), plan=a.plan, test=a.test)
-    out(a, r, f"cancelled {r['cancelled']} attempts")
+    out(a, r, f"cancelled {r['cancelled']} attempts" +
+        (f"; stopped build(s) {', '.join(r['builds_stopped'])}" if r.get("builds_stopped") else ""))
 
 
 def attempt_dir(site, a):
