@@ -2059,11 +2059,12 @@ class Broker:
             if top in seen:
                 continue
             seen.add(top)
-            users = self.db.q("SELECT DISTINCT c.name cname, c.user cuser, p.name pname FROM builds o JOIN plans p ON "
+            users = self.db.q("SELECT DISTINCT c.name cname, c.user cuser, p.name pname, p.state pstate FROM builds o JOIN plans p ON "
                               "o.plan_id=p.id JOIN clients c ON p.client_id=c.id WHERE o.deleted=0 AND (o.id=? OR o.path=?) "
                               "ORDER BY o.id", b["id"], b["path"])
-            if req.get("plan") and req["plan"] not in {u["pname"] for u in users}:
-                continue
+            if req.get("plan") and (req["plan"] not in {u["pname"] for u in users} or any(
+                    u["pname"] != req["plan"] and u["pstate"] not in ("done", "cancelled") for u in users)):
+                continue        # --plan frees that plan's builds: not one another live plan still shares
             if req.get("user") and req["user"] not in {u["cuser"] for u in users}:
                 continue
             if req.get("status") and b["status"] != req["status"]:
