@@ -8,6 +8,7 @@ Protocol: one JSON request per connection, one JSON reply: {"op": ..., ...} -> {
 "error": "..."}.
 """
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -42,6 +43,17 @@ def now():
 def fmt_t(t):
     return time.strftime("%H:%M", time.gmtime(t)) if t else "-"
 
+
+
+def build_dir_name(b):
+    """A build's directory: tree, commit and flavour, and a digest of the build's own options when it has any.
+    Builds of one commit with different options (cmake_args, targets) are different builds: in one directory the
+    second would reuse the first's cmake configuration (cmake runs only when there is no build.ninja) and
+    silently drop its own cmake_args."""
+    name = f"{b['tree']}-{b['sha'][:12]}-{b['flavour']}"
+    if b.get("opts"):
+        name += "-" + hashlib.sha1(b["opts"].encode()).hexdigest()[:8]
+    return name
 
 class Broker:
     def __init__(self, site):
@@ -1671,7 +1683,7 @@ class Broker:
             if shutil.disk_usage(self.site.disk_path).free < self.site["min_free_gb"] * 2**30:
                 return "floor"
             base = self.site.shared_builds_dir() if b["shared"] else self.site.builds_dir(b["uid"])
-            top = os.path.join(base, f"{b['tree']}-{b['sha'][:12]}-{b['flavour']}")
+            top = os.path.join(base, build_dir_name(b))
             path = os.path.join(top, "src", "build")
         ldir = self.build_log_dir(b)
         self.mkdir_for(ldir, b["uid"], shared=bool(b["shared"]))
