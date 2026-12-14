@@ -62,7 +62,7 @@ def make_toy(d):
     files = {
         "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
                           "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)\nadd_executable(fake_gtest fake.c)\n"
-                          "add_custom_target(slowdown ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/SLOW || sleep 12\")\n"
+                          "add_custom_target(slowdown ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/SLOW || sleep 12\" VERBATIM)\n"
                           "add_custom_target(gitver ALL COMMAND sh ${CMAKE_SOURCE_DIR}/gitver.sh ${CMAKE_SOURCE_DIR})\n"
                           "add_custom_target(broken ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/BROKEN\")\n"
                           "if(WITH_CRIMSON)\nadd_executable(crimson-osd fake.c)\nendif()\n"
@@ -121,6 +121,9 @@ int main(int c, char **v) {
     sh("git add -A && git -c user.name=t -c user.email=t@t commit -qm fix && git branch fix", cwd=d)
     # a branch whose build is slow (for a rebuild while it builds)
     sh("git checkout -q -b slow base && touch SLOW && git add SLOW && git -c user.name=t -c user.email=t@t commit -qm slow "
+       "&& git checkout -q main", cwd=d)
+    # another slow commit, built only by the plan that is cancelled while it builds
+    sh("git checkout -q -b slowc slow && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m slowc "
        "&& git checkout -q main", cwd=d)
     # a commit where one unrelated target fails to build (as a release ref's test binary can)
     sh("git checkout -q -b broken fix && touch BROKEN && git add BROKEN && git -c user.name=t -c user.email=t@t commit "
@@ -449,6 +452,31 @@ tests:
                                input="name: pcrimbad\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\n"
                                      f"tests: {{v: {{kind: vstart, build: b, {bad}, workloads: [{{type: shell, cmd: 'true'}}]}}}}\n")
             check(r.returncode != 0 and why in r.stderr and "unknown keys" not in r.stderr, f"a bad {why} value is refused ({r.stderr.strip()[:100]})")
+        print("builds of one commit with other cmake_args: their own dir, configured with them")
+        cq("submit", "-", inp="name: pcrim2\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix, flavour: crimson, "
+                              "cmake_args: ['-DTOYFLAG=two']}}\ntests:\n"
+                              "  cache: {kind: shell, build: b, cmd: \"grep -q '^TOYFLAG:[A-Z]*=two' CMakeCache.txt\"}\n")
+        t = wait_done("pcrim2")
+        p1, p2 = plan("pcrim")["builds"][0]["path"], plan("pcrim2")["builds"][0]["path"]
+        check(t["cache"]["status"] == "passed" and p1 != p2,
+              f"a second build of a commit with other cmake_args does not reuse the first's configuration "
+              f"({t['cache']['status']}; {p1} vs {p2})")
+        print("cancelling a plan stops its running build")
+        cq("submit", "-", inp="name: pcanb\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: slowc}}\n"
+                              "tests: {x: {kind: shell, build: b, cmd: 'true'}}\n")
+        for _ in range(120):
+            if plan("pcanb")["builds"][0]["status"] == "building":
+                break
+            time.sleep(0.25)
+        t0 = time.time()
+        said = cq("cancel", "pcanb")
+        st = "building"
+        while time.time() - t0 < 30 and st == "building":
+            time.sleep(0.25)
+            st = plan("pcanb")["builds"][0]["status"]
+        took = time.time() - t0
+        check(st == "failed" and took < 8 and "stopped build(s) b" in said,
+              f"cancel stops the plan's running build ({st} after {took:.1f} s; {said.strip()})")
         sys.path.insert(0, REPO)
         from cq import executor
         D = os.path.join(work, "crimson-cluster")
