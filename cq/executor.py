@@ -771,8 +771,10 @@ def do_vstart(st):
             pass
     stop_cluster(st, D)
     out = os.path.join(D, "out")
-    if not ok and os.path.isdir(out):
-        with tarfile.open(os.path.join(st.dir, "out-logs.tgz"), "w:gz") as tf:
+    if os.path.isdir(out):
+        # kept even when the workloads passed: a core at stop (seen only by the broker, afterwards) still fails the
+        # test, and these logs tell which crash it was. The broker deletes them if the test stays passed.
+        with tarfile.open(os.path.join(st.dir, "out-logs.tgz"), "w:gz", compresslevel=9 if not ok else 1) as tf:
             for p in glob.glob(os.path.join(out, "*.log")):
                 tf.add(p, arcname=os.path.basename(p))
     shutil.rmtree(D, ignore_errors=True)
@@ -792,7 +794,7 @@ def do_vstart(st):
         fail = f"workload {r['name']}: {r['summary']}\n" + "\n".join(
             st.text()[r["log_from"]:r.get("log_to")].splitlines()[-30:])
     return {"status": "passed" if ok else ("timeout" if any(r["timeout"] and not r["ok"] for r in rows) else "failed"),
-            "summary": summ, "counts": counts, "failure": fail}
+            "summary": summ, "counts": counts, "failure": fail, "drop_if_passed": ["out-logs.tgz"]}
 
 
 def parse_minutes(v):

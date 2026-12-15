@@ -1896,6 +1896,12 @@ class Broker:
                 res["status"] = "cancelled"
             if key[0] == "a":
                 self.attribute_cores(r, res)
+                if res.get("status") == "passed":       # logs the executor kept in case a core failed the test
+                    for f in res.get("drop_if_passed") or []:
+                        try:
+                            os.remove(os.path.join(r["dir"], os.path.basename(f)))
+                        except OSError:
+                            pass
             if key[0] == "b":
                 self.finish_build(key[1], res, r)
             else:
