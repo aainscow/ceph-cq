@@ -92,7 +92,7 @@ int main(int c, char **v) {
         # then a fake cluster comes up, an OSD that leaves vstart's session (as ceph-osd does) and an MDS that stays
         # in it (as ceph-mds does), with a bin/ceph that says the OSD is up
         "src/vstart.sh": '#!/bin/bash\necho "toy vstart: $*"\n[ "${MDS:-0}" -gt 0 ] || exit 1\n'
-                         'mkdir -p bin "$VSTART_DEST/out"\n'
+                         'mkdir -p bin "$VSTART_DEST/out"; echo osd-log > "$VSTART_DEST/out/osd.0.log"\n'
                          'printf \'#!/bin/sh\\necho "{\\\\"num_up_osds\\\\": 1}"\\n\' > bin/ceph; chmod +x bin/ceph\n'
                          'setsid perl -e \'$0 = shift; sleep 600\' "ceph-osd -i 0 -c $VSTART_DEST/ceph.conf" '
                          '</dev/null >/dev/null 2>&1 &\n'
@@ -155,7 +155,8 @@ def main():
     os.makedirs(os.path.join(work, "local-prompts"))
     with open(os.path.join(work, "local-prompts", "guide-areas.md"), "w") as f:
         f.write("LOCAL TREE NOTE: the downstream tree here uses GCC 11.\n")
-    ENV = dict(os.environ, CQ_SITE=site, CQ_ORPHAN_AGE="0")   # a build dir a rebuild just left is cleanable at once
+    ENV = dict(os.environ, CQ_SITE=site, CQ_ORPHAN_AGE="0",   # a build dir a rebuild just left is cleanable at once
+               CQ_COREDUMP_JOURNAL=os.path.join(work, "fake-coredumps.json"))   # cores the tests fake
     for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR"):   # not the title of the chat running this test
         ENV.pop(k, None)
     broker = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
@@ -552,6 +553,28 @@ tests:
         check(t["fs"]["status"] == "passed", f"the MDS vstart started is still running for the workloads ({t['fs']['status']})")
         left = subprocess.run(["pgrep", "-f", f"ceph-(osd|md[s]) -i . -c {work}/clusters-ram"], capture_output=True, text=True).stdout
         check(not left.strip(), f"teardown stops the cluster's MDS and OSD ({left.split()})")
+        check(not os.path.exists(os.path.join(t["fs"]["attempts"][-1]["dir"], "out-logs.tgz")),
+              "a vstart test that passed keeps no out-logs.tgz")
+        print("a vstart test whose workloads pass but which leaves a core keeps its cluster logs (feature request #10)")
+        fake = os.path.join(work, "fake-coredumps.json")       # the broker reads it in place of journalctl
+        with open(os.path.join(work, "fakecore.sh"), "w") as fh:
+            fh.write('printf \'{"__REALTIME_TIMESTAMP": "%s", "COREDUMP_UNIT": "session-1.scope", "COREDUMP_UID": "%s", '
+                     '"COREDUMP_CWD": "/x/builds/toy", "COREDUMP_EXE": "/x/bin/crimson-osd", "COREDUMP_PID": "999999", '
+                     f'"COREDUMP_SIGNAL_NAME": "SIGSEGV"}}\\n\' "$(date +%s%6N)" "$(id -u)" > {fake}\n')
+        cq("submit", "-", inp="name: pcore\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              f"  vc: {{kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, "
+                              f"workloads: [{{type: shell, cmd: 'bash {work}/fakecore.sh'}}]}}\n")
+        t = wait_done("pcore")
+        os.remove(fake)
+        tgz = os.path.join(t["vc"]["attempts"][-1]["dir"], "out-logs.tgz")
+        check(t["vc"]["status"] == "failed" and "core(s)" in (t["vc"]["attempts"][-1]["summary"] or ""),
+              f"a core fails a vstart test whose workloads passed ({t['vc']['status']}: {t['vc']['attempts'][-1]['summary']})")
+        names = []
+        if os.path.exists(tgz):
+            import tarfile
+            with tarfile.open(tgz) as tf:
+                names = tf.getnames()
+        check("osd.0.log" in names, f"the failed-by-core test kept out-logs.tgz with the OSD log ({names})")
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)

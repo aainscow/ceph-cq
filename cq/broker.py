@@ -1906,10 +1906,15 @@ class Broker:
         its own transient unit, so a core from another job (or from a person's manual work) is never blamed on
         this test. Dev mode: same uid, inside the step's time window and directories ('probable')."""
         try:
-            out = subprocess.run(["journalctl", "-o", "json", "--since", f"@{int(r['started']) - 1}",
-                                  "MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1"], capture_output=True, text=True,
-                                 timeout=60).stdout
-        except (OSError, subprocess.TimeoutExpired):
+            if os.environ.get("CQ_COREDUMP_JOURNAL"):       # tests: journal entries from a file, not journalctl
+                with open(os.environ["CQ_COREDUMP_JOURNAL"]) as f:
+                    out = "\n".join(l for l in f.read().splitlines()
+                                     if int(json.loads(l).get("__REALTIME_TIMESTAMP", 0)) >= (int(r["started"]) - 1) * 10**6)
+            else:
+                out = subprocess.run(["journalctl", "-o", "json", "--since", f"@{int(r['started']) - 1}",
+                                      "MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1"], capture_output=True, text=True,
+                                     timeout=60).stdout
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             return
         cores = []
         for line in out.splitlines():
