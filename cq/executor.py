@@ -361,7 +361,9 @@ def do_gtest(st):
         cmd.append(f"--gtest_filter={t['filter']}")
     if t.get("repeat"):
         cmd.append(f"--gtest_repeat={t['repeat']}")
-    rc, to = st.run(cmd, cwd=st.dir, env=ceph_env(s["build_dir"], t.get("env")))
+    # from the build dir, as ctest runs it (add_ceph_unittest: WORKING_DIRECTORY ${CMAKE_BINARY_DIR}); fixtures load
+    # ./lib from there. The log stays in the run dir.
+    rc, to = st.run(cmd, cwd=s["build_dir"], env=ceph_env(s["build_dir"], t.get("env")))
     text = st.text()
     ran = sum(int(x) for x in re.findall(r"^\[=+\] (\d+) tests? from \d+ test (?:suites?|cases?) ran", text, re.M))
     passed = sum(int(x) for x in re.findall(r"^\[  PASSED  \] (\d+) tests?", text, re.M))
