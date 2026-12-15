@@ -82,6 +82,9 @@ int main(int c, char **v) {
   const char *f = "";
   for (int i = 1; i < c; i++) if (!strncmp(v[i], "--gtest_filter=", 15)) f = v[i] + 15;
   if (!strcmp(f, "None*")) { printf("[==========] 0 tests from 0 test suites ran. (0 ms total)\n[  PASSED  ] 0 tests.\n"); return 0; }
+  if (getenv("NEED_BUILD_CWD") && access("bin/fake_gtest", X_OK)) {   /* a fixture that loads ./lib, as ctest runs it */
+    printf("[==========] 1 test from 1 test suite ran. (1 ms total)\ndlopen(./lib/libec_jerasure.so): No such file\n"
+           "[  PASSED  ] 0 tests.\n[  FAILED  ] 1 test, listed below:\n[  FAILED  ] Suite.NeedsBuildCwd\n"); return 1; }
   int flaky = getenv("FLAKY") && getpid() % 2;
   printf("[==========] 3 tests from 1 test suite ran. (1 ms total)\n");
   if (flaky) { printf("x.cc:1: Failure\n[  FAILED  ] Suite.Flaky\n[  PASSED  ] 2 tests.\n[  FAILED  ] 1 test, listed below:\n[  FAILED  ] Suite.Flaky\n"); return 1; }
@@ -219,6 +222,7 @@ tests:
   unit:     {kind: ctest, build: b, compare_with: base}
   gt:       {kind: gtest, build: b, binary: fake_gtest}
   gt-empty: {kind: gtest, build: b, binary: fake_gtest, filter: 'None*'}
+  gt-cwd:   {kind: gtest, build: b, binary: fake_gtest, env: {NEED_BUILD_CWD: '1'}}
   sa:       {kind: standalone, build: b, script: 'misc/*.sh'}
   repro:    {kind: standalone, build: base, script_from: b, script: misc/newtest.sh, expect: fail}
   bad:      {kind: shell, build: b, cmd: 'exit 3', compare_with: base}
@@ -229,6 +233,8 @@ tests:
         check(t["gt"]["status"] == "passed" and t["gt"]["attempts"][-1]["counts"]["skipped"] == 1
               and t["gt"]["attempts"][-1]["counts"]["skip_reasons"] == ["needs a feature"], "gtest: skips and reasons counted")
         check(t["gt-empty"]["status"] == "error", "0 tests ran is an error, not a pass")
+        check(t["gt-cwd"]["status"] == "passed", "gtest runs the binary from the build dir, as ctest does (feature "
+              f"request #11: ./lib): {t['gt-cwd']['status']} {t['gt-cwd']['attempts'][-1]['summary']}")
         check(sorted(n for n in t if n.startswith("sa/")) == ["sa/bug", "sa/leaves", "sa/newtest", "sa/pass"],
               "glob: one test per script")
         check(t["repro"]["status"] == "passed" and "as expected" in t["repro"]["attempts"][-1]["summary"],
