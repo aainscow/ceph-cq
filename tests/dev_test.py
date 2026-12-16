@@ -770,8 +770,13 @@ tests:
         r = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "plans"], capture_output=True,
                                       text=True, env=ENV).stdout)
         check(len(r["plans"]) >= 4, "rename keeps the chat's plans")
+        peer("msg", "inbox")                          # read: the waiter below must wait for the next message
+        pw = subprocess.Popen([*CQ, "--name", PEER, "msg-wait", "--timeout", "600"], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env=ENV)
+        time.sleep(2)
         broker.terminate()
         broker.wait(180)
+        time.sleep(12)                                # the waiter polls every 10 s: one poll finds no broker
         with open(os.path.join(work, "prompts", "guide-debug.md"), "a") as f:
             f.write("\nanother change\n")
         cq_ = lambda: None
@@ -789,6 +794,16 @@ tests:
             time.sleep(0.25)
         check("guidance changed" in r.stdout and "debug" in r.stdout,
               "a restart (deploy) with changed guides messages the chats that read them")
+        subprocess.run([*CQ, "--name", "cq dev test 2", "msg", "send", "--to", PEER, "--subject", "after restart",
+                        "still there?"], capture_output=True, text=True, env=ENV)
+        try:
+            pout, perr = pw.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            pw.kill()
+            pout, perr = pw.communicate()
+        check(pw.returncode == 0 and "==" in pout and "Traceback" not in perr,
+              f"a msg-wait outlives a broker restart (a deploy) and gets the next message (rc={pw.returncode}, "
+              f"{perr.strip()[-120:]!r})")
         broker2.terminate()
         broker2.wait(180)
         print("no build starts below the disk floor")
