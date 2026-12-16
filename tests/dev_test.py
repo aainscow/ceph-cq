@@ -571,6 +571,21 @@ tests:
         check(not left.strip(), f"teardown stops the cluster's MDS and OSD ({left.split()})")
         check(not os.path.exists(os.path.join(t["fs"]["attempts"][-1]["dir"], "out-logs.tgz")),
               "a vstart test that passed keeps no out-logs.tgz")
+        print("osds_after: a workload that stops the OSDs on purpose is not failed by the OSD count (T34, msg 178)")
+        stop = "pkill -TERM -f \"ceph-os[d] -i 0 -c $VSTART_DEST/ceph.conf\"; sleep 1"
+        cq("submit", "-", inp="name: posda\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              f"  any:  {{kind: vstart, build: b, osds: 1, mdss: 1, workloads: [{{type: shell, cmd: '{stop}', osds_after: any}}]}}\n"
+                              f"  zero: {{kind: vstart, build: b, osds: 1, mdss: 1, workloads: [{{type: shell, cmd: '{stop}', osds_after: 0}}]}}\n"
+                              f"  none: {{kind: vstart, build: b, osds: 1, mdss: 1, workloads: [{{type: shell, cmd: '{stop}'}}]}}\n")
+        t = wait_done("posda")
+        check(t["any"]["status"] == "passed" and t["zero"]["status"] == "passed",
+              f"osds_after: any / 0 pass a workload that stops its OSDs ({t['any']['status']}, {t['zero']['status']})")
+        check(t["none"]["status"] == "failed" and "osd processes 0/1" in (t["none"]["attempts"][-1]["summary"] or ""),
+              f"without osds_after the count still fails it ({t['none']['attempts'][-1]['summary']})")
+        r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: posdb\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\n"
+                           "tests: {v: {kind: vstart, build: b, workloads: [{type: shell, cmd: 'true', osds_after: some}]}}\n",
+                           capture_output=True, text=True, env=ENV)
+        check(r.returncode != 0 and "osds_after" in r.stderr, f"osds_after: some is refused ({r.stderr.strip()[-90:]})")
         print("a vstart test whose workloads pass but which leaves a core keeps its cluster logs (feature request #10)")
         fake = os.path.join(work, "fake-coredumps.json")       # the broker reads it in place of journalctl
         with open(os.path.join(work, "fakecore.sh"), "w") as fh:

@@ -58,6 +58,11 @@ tests:
       - {type: gtest, binary: ceph_test_rados_api_io_pp, timeout: 1800}
       - {type: io_sequence, args: [--pool, ecp, --parallel, '4'], timeout: 600, cap_ok: true}
       - {type: shell, name: bench, cmd: 'rados -p rep bench 30 write --no-cleanup'}
+      # a workload that stops OSDs on purpose: osds_after: <n> or any (the OSD count check after it);
+      # asserts and signals in the logs still fail it. Put it last: later workloads expect every OSD up.
+      # (only this cluster's OSDs: match its $CEPH_CONF, never every OSD you own)
+      - {type: shell, name: stop-check, osds_after: any,
+         cmd: 'pkill -TERM -f "osd -i [0-9]+ -c $CEPH_CONF" && sleep 10 && ! grep -q "FAILED ceph_assert" $VSTART_DEST/out/osd.*.log'}
 sequence:                             # optional: cheap tests first, expensive ones only if they pass
   - run: [unit, objstore, mgr-py, repro]
   - when: {passed: [unit]}

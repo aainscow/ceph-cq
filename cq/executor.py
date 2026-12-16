@@ -730,7 +730,9 @@ def do_vstart(st):
                 rc, to = st.run(w["cmd"], cwd=bdir, env=env, shell=True, timeout=wt)
                 ok = rc == 0 or bool(to and w.get("cap_ok"))
                 summ = f"rc={rc}"
-            crash = cluster_check(D, nosd, seen)
+            # osds_after: a workload that stops OSDs on purpose says how many it leaves up ('any': no count)
+            oa = w.get("osds_after", nosd)
+            crash = cluster_check(D, None if oa == "any" else int(oa), seen)
             if crash:
                 ok = False
                 summ += f"; {crash}"
@@ -833,7 +835,8 @@ def stop_cluster(st, D):
 
 
 def cluster_check(D, nosd, seen):
-    """A crash since the last check: OSD processes missing, or a log newly showing an assert or a signal."""
+    """A crash since the last check: OSD processes missing (unless nosd is None: no count), or a log newly
+    showing an assert or a signal."""
     import glob
     pat = rf"(ceph|crimson)-osd .*-c {re.escape(D)}/ceph\.conf"
     out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-af", pat], capture_output=True, text=True).stdout
@@ -854,7 +857,7 @@ def cluster_check(D, nosd, seen):
                 asserts.append(b)
     seen.update(asserts)
     bad = []
-    if up != nosd:
+    if nosd is not None and up != nosd:
         bad.append(f"osd processes {up}/{nosd}")
     if asserts:
         bad.append("assert/signal in " + " ".join(asserts))

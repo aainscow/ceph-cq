@@ -138,6 +138,10 @@ def validate(spec):
                 for r in WORKLOADS[wt]:
                     if r not in w:
                         raise PlanError(f"test {tname!r} workload {i} ({wt}) needs {r!r}")
+                oa = w.get("osds_after")
+                if oa is not None and oa != "any" and not (isinstance(oa, int) and not isinstance(oa, bool) and oa >= 0):
+                    raise PlanError(f"test {tname!r} workload {i}: osds_after is 'any' or the number of OSDs the "
+                                    "workload leaves running (it stops some on purpose)")
         if t.get("kernel") and t.get("kernel") not in spec["builds"]:
             raise PlanError(f"test {tname!r}: kernel {t['kernel']!r} is not a build (a build of a kernel tree)")
         if kind == "kvm" and t.get("cluster_log_check") and not t.get("cluster_log"):

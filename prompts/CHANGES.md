@@ -101,3 +101,9 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
 Each standalone test now runs in its own network namespace with only loopback, so two copies of a script with
 a hard-coded mon port (yours or another chat's) run at once without "Address already in use", and no longer
 wait for each other's port. A standalone script can't reach the network outside the host's loopback.
+
+## 2026-12-16 15:00 primer: osds_after on a vstart workload
+A workload that stops OSDs on purpose (a shutdown test: SIGTERM, then check the logs) can say `osds_after: any`,
+or the number it leaves running. cq's OSD count after that workload then expects that number instead of failing
+it with "osd processes 0/3". Asserts and signals in the logs still fail it. Put such a workload last. Kill only
+your own cluster's OSDs: match `-c $CEPH_CONF`.
