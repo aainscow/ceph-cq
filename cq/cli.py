@@ -17,23 +17,38 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPTS = os.path.join(os.path.dirname(HERE), "prompts")
 
 
-def call(site, op, **kw):
+class BrokerGone(Exception):
+    """The broker is not there, or went away mid-reply: it restarts in place on every deploy."""
+
+
+def call(site, op, _retry=False, **kw):
+    """One request. With _retry, a missing broker raises BrokerGone for the caller to wait out (msg-wait);
+    without, cq stops with the reason."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.connect(site.socket)
     except OSError as e:
+        if _retry:
+            raise BrokerGone(str(e))
         die(f"cannot reach cq-broker at {site.socket}: {e}. Is it running? (cq setup; systemctl status cq-broker)")
     kw["op"] = op
     if kw.get("name") and op != "hello" and not getattr(call, "named", False):
         call.named = True                         # once per command: a stale or placeholder name gets noticed
         print(f"cq: as {kw['name']!r}", file=sys.stderr)
-    s.sendall((json.dumps(kw) + "\n").encode())
     data = b""
-    while not data.endswith(b"\n"):
-        chunk = s.recv(1 << 16)
-        if not chunk:
-            break
-        data += chunk
+    try:
+        s.sendall((json.dumps(kw) + "\n").encode())
+        while not data.endswith(b"\n"):
+            chunk = s.recv(1 << 16)
+            if not chunk:
+                break
+            data += chunk
+    except OSError as e:
+        if _retry:
+            raise BrokerGone(str(e))
+        die(f"lost cq-broker mid-reply: {e} (it restarts on a deploy: run the command again)")
+    if _retry and not data.endswith(b"\n"):
+        raise BrokerGone("no reply")
     rep = json.loads(data or b'{"ok": false, "error": "no reply"}')
     if rep.get("notice") and not getattr(call, "noticed", False):
         call.noticed = True                       # once per command
@@ -587,10 +602,15 @@ def cmd_msg_wait(site, a):
     start = time.time()
     end = start + a.timeout
     while time.time() < end:
-        r = call(site, "msg_inbox", name=name_of(a), peek=True)
+        try:
+            r = call(site, "msg_inbox", _retry=True, name=name_of(a), peek=True)
+            ev = [e for e in call(site, "events", _retry=True, name=name_of(a), since=start)["events"]
+                  if e["kind"] == "plan-done"]
+        except BrokerGone:
+            time.sleep(5)                         # a deploy restarts the broker: wait it out, keep waiting
+            continue
         if r["messages"]:
             return cmd_msg(site, argparse.Namespace(**{**vars(a), "action": "inbox", "all": False, "peek": False}))
-        ev = [e for e in call(site, "events", name=name_of(a), since=start)["events"] if e["kind"] == "plan-done"]
         if ev:
             for e in ev:
                 print(f"{time.strftime('%H:%M:%S', time.gmtime(e['ts']))} {e['text']}   (cq show <plan> -v)")
