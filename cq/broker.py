@@ -1932,6 +1932,7 @@ class Broker:
                                      timeout=60).stdout
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return
+        known_cores = ((read_json(os.path.join(r["dir"], "step.json")) or {}).get("test") or {}).get("known_cores") or []
         cores = []
         for line in out.splitlines():
             try:
@@ -1951,13 +1952,25 @@ class Broker:
                     continue
                 how = "probable"
             exe = e.get("COREDUMP_EXE", "?")
+            # systemd-coredump's journal MESSAGE carries the stack trace: a test's known_cores match on it
+            trace = e.get("MESSAGE") if isinstance(e.get("MESSAGE"), str) else ""
+            known = None
+            if known_cores and trace:
+                trace = demangle(trace)       # the journal's frames are mangled (_ZN13ECExtentCache3LRU...)
+                known = next((kc for kc in known_cores if re.search(kc["match"], trace)), None)
             cores.append({"exe": exe, "pid": e.get("COREDUMP_PID"), "signal": e.get("COREDUMP_SIGNAL_NAME"),
-                          "attribution": how, "noisy": os.path.basename(exe) in (self.site.get("noisy_cores") or [])})
+                          "attribution": how, "noisy": os.path.basename(exe) in (self.site.get("noisy_cores") or []),
+                          "known": str(known["tracker"]) if known else None})
         if not cores:
             return
         res.setdefault("counts", {})["cores"] = cores[:50]
-        real = [c for c in cores if not c["noisy"]]
+        known = [c for c in cores if c["known"] and not c["noisy"]]
+        real = [c for c in cores if not c["noisy"] and not c["known"]]
         names = sorted({os.path.basename(c["exe"]) for c in real})
+        if known:
+            # a crash already filed (tracker): reported, but it does not fail the test
+            res["summary"] = (res.get("summary") or "") + f"; {len(known)} known core(s) (tracker " + \
+                ", ".join(sorted({c["known"] for c in known})) + ")"
         if real:
             res["summary"] = (res.get("summary") or "") + f"; {len(real)} core(s): {', '.join(names)[:120]}"
             if res.get("status") == "passed":
@@ -1965,7 +1978,7 @@ class Broker:
         # backtraces for the agent, next to the logs (coredumpctl needs root for other users' cores)
         try:
             with open(os.path.join(r["dir"], "cores.txt"), "w") as f:
-                for c in real[:5]:
+                for c in (real + known)[:5]:
                     f.write(f"===== {c['exe']} pid {c['pid']} {c['signal']} ({c['attribution']})\n")
                     f.write(subprocess.run(["coredumpctl", "info", "--no-pager", str(c["pid"])], capture_output=True,
                                            text=True, timeout=300).stdout[-60000:])
@@ -2271,6 +2284,14 @@ def du(path):
             except OSError:
                 pass
     return tot
+
+
+def demangle(text):
+    """C++ names in a stack trace, readable: what a known_cores regex is written against."""
+    try:
+        return subprocess.run(["c++filt"], input=text, capture_output=True, text=True, timeout=30).stdout or text
+    except (OSError, subprocess.TimeoutExpired):
+        return text
 
 
 def read_json(p):

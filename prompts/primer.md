@@ -170,6 +170,9 @@ not. The user reads your answers.
 - **`shell` and `kvm` tests need no build.**
 - **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
   `known-fail`. The site has its own list too.
+- **`known_cores`:** on a test, `[{match: <regex>, tracker: <id>}]`. A core whose stack trace (systemd's, from
+  the journal) matches is reported as "known core(s) (tracker <id>)" and does not fail the test; any other core
+  still does. Use it for a crash already filed, such as one at OSD stop, not to hide a new one.
 - **Commands:**
 
       cq priority <plan> <0-4>

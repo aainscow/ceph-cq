@@ -107,3 +107,9 @@ A workload that stops OSDs on purpose (a shutdown test: SIGTERM, then check the 
 or the number it leaves running. cq's OSD count after that workload then expects that number instead of failing
 it with "osd processes 0/3". Asserts and signals in the logs still fail it. Put such a workload last. Kill only
 your own cluster's OSDs: match `-c $CEPH_CONF`.
+
+## 2026-12-16 15:30 primer: known_cores on a test
+`known_cores: [{match: <regex>, tracker: <id>}]` on a test reports a core whose stack trace matches as
+"known core(s) (tracker <id>)" instead of failing the test. For crashes already filed, such as crimson OSDs
+aborting at stop (tracker 84446). Cores that don't match still fail the test, and cores.txt keeps the backtraces
+of both kinds.

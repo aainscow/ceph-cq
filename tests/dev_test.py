@@ -591,7 +591,8 @@ tests:
         with open(os.path.join(work, "fakecore.sh"), "w") as fh:
             fh.write('printf \'{"__REALTIME_TIMESTAMP": "%s", "COREDUMP_UNIT": "session-1.scope", "COREDUMP_UID": "%s", '
                      '"COREDUMP_CWD": "/x/builds/toy", "COREDUMP_EXE": "/x/bin/crimson-osd", "COREDUMP_PID": "999999", '
-                     f'"COREDUMP_SIGNAL_NAME": "SIGSEGV"}}\\n\' "$(date +%s%6N)" "$(id -u)" > {fake}\n')
+                     '"COREDUMP_SIGNAL_NAME": "SIGSEGV", "MESSAGE": "Process 999999 (crimson-osd) dumped core. '
+                     f'Stack trace: #0 _ZN13ECExtentCache3LRU7discardEv (crimson-osd + 0x1) #1 _ZN9ECBackendD1Ev (crimson-osd + 0x2)"}}\\n\' "$(date +%s%6N)" "$(id -u)" > {fake}\n')
         cq("submit", "-", inp="name: pcore\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
                               f"  vc: {{kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, "
                               f"workloads: [{{type: shell, cmd: 'bash {work}/fakecore.sh'}}]}}\n")
@@ -606,6 +607,22 @@ tests:
             with tarfile.open(tgz) as tf:
                 names = tf.getnames()
         check("osd.0.log" in names, f"the failed-by-core test kept out-logs.tgz with the OSD log ({names})")
+        print("known_cores: a core whose backtrace matches a filed crash is reported, and does not fail the test (#10)")
+        cq("submit", "-", inp="name: pknown\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              f"  kn: {{kind: vstart, build: b, osds: 1, mdss: 1, workloads: [{{type: shell, cmd: 'bash {work}/fakecore.sh'}}], "
+                              "known_cores: [{match: 'ECExtentCache::LRU::discard', tracker: 84446}]}\n"
+                              f"  un: {{kind: vstart, build: b, osds: 1, mdss: 1, workloads: [{{type: shell, cmd: 'bash {work}/fakecore.sh'}}], "
+                              "known_cores: [{match: 'PG::something_else', tracker: 1}]}\n")
+        t = wait_done("pknown")
+        os.remove(fake)
+        sk, su = t["kn"]["attempts"][-1]["summary"] or "", t["un"]["attempts"][-1]["summary"] or ""
+        check(t["kn"]["status"] == "passed" and "known core(s) (tracker 84446)" in sk,
+              f"a known core passes, and is named in the summary ({t['kn']['status']}: {sk})")
+        check(t["un"]["status"] == "failed" and "1 core(s)" in su, f"a core known_cores does not match still fails ({su})")
+        r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pknownbad\nreview: {skip: dev}\n"
+                           "builds: {b: {tree: toy, ref: fix}}\ntests: {x: {kind: shell, build: b, cmd: 'true', "
+                           "known_cores: [{match: '(unclosed', tracker: 1}]}}\n", capture_output=True, text=True, env=ENV)
+        check(r.returncode != 0 and "known_cores" in r.stderr, f"a bad known_cores regex is refused ({r.stderr.strip()[-80:]})")
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)

@@ -24,7 +24,7 @@ KINDS = {
 OBJECTSTORES = ("bluestore", "memstore", "cyanstore", "seastore")    # vstart.sh --<name>
 CRIMSON_ONLY = ("cyanstore", "seastore")
 WORKLOADS = {"gtest": ["binary"], "io_sequence": [], "shell": ["cmd"]}
-COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority", "why"]
+COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority", "why", "known_cores"]
 NO_BUILD_OK = ("shell", "kvm")
 
 
@@ -147,6 +147,14 @@ def validate(spec):
         if kind == "kvm" and t.get("cluster_log_check") and not t.get("cluster_log"):
             raise PlanError(f"test {tname!r}: cluster_log_check on a kvm test needs cluster_log: [<glob>] (where the "
                             "rig's cluster writes its cluster log, e.g. $CHAOS_DIR/out/cluster.mon.*.log)")
+        for j, kc in enumerate(t.get("known_cores") or []):
+            if not isinstance(kc, dict) or not isinstance(kc.get("match"), str) or not kc.get("tracker"):
+                raise PlanError(f"test {tname!r} known_cores[{j}]: {{match: <regex on the core's backtrace>, "
+                                "tracker: <id>}} (a crash already filed, so a core that matches does not fail the test)")
+            try:
+                re.compile(kc["match"])
+            except re.error as e:
+                raise PlanError(f"test {tname!r} known_cores[{j}]: match is not a regex: {e}")
         sf = t.get("script_from")
         if sf and sf not in spec["builds"]:
             raise PlanError(f"test {tname!r}: script_from {sf!r} is not a build")
