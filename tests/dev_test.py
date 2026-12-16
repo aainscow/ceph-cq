@@ -463,6 +463,11 @@ tests:
         r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], capture_output=True, text=True, env=ENV,
                            input="name: pbad\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix, targets: fake_gtest}}" + one)
         check(r.returncode != 0 and "targets" in r.stderr, "targets must be a list")
+        print("cq top: a chat keeps its colour when the chats' order changes (they are listed by last activity)")
+        sys.path.insert(0, REPO)
+        from cq import topui
+        a, b = topui.chat_style("u/A", []), topui.chat_style("u/A", ["u/B", "u/C"])
+        check(a == b, f"a chat's colour does not depend on its place in the list ({a} vs {b})")
         print("crimson: a crimson build, crimson OSDs in a vstart test, teardown and crash checks that see crimson-osd")
         cq("submit", "-", inp="name: pcrim\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix, flavour: crimson, "
                               "cmake_args: ['-DTOYFLAG=on']}}\ntests:\n"
