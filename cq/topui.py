@@ -15,6 +15,7 @@ import os
 import shutil
 import sys
 import time
+import zlib
 
 STATUS_STYLE = {"passed": "ok", "failed": "bad", "error": "bad", "timeout": "bad", "flaky": "warn",
                 "known-fail": "dim", "skipped": "dim", "cancelled": "dim", "blocked": "bad", "running": "warn",
@@ -31,10 +32,10 @@ def dur(s):
     return f"{s // 3600}h{s % 3600 // 60:02d}" if s >= 3600 else (f"{s // 60}m{s % 60:02d}" if s >= 60 else f"{s}s")
 
 
-def chat_style(chat, order):
-    if chat not in order:
-        order.append(chat)
-    return CHAT_STYLES[order.index(chat) % len(CHAT_STYLES)]
+def chat_style(chat, order=None):
+    """A chat's colour, from its name: the chats are listed by last activity, so a colour by place in the list
+    swapped between chats on every refresh."""
+    return CHAT_STYLES[zlib.crc32(chat.encode()) % len(CHAT_STYLES)]
 
 
 def render(snap, width, sel, show_all=True):
