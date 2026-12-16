@@ -468,6 +468,11 @@ tests:
         from cq import topui
         a, b = topui.chat_style("u/A", []), topui.chat_style("u/A", ["u/B", "u/C"])
         check(a == b, f"a chat's colour does not depend on its place in the list ({a} vs {b})")
+        print("feature #9: a standalone step's unit gets its own network namespace (root mode)")
+        from cq import broker as brokermod
+        check("--property=PrivateNetwork=yes" in brokermod.step_properties("standalone")
+              and not brokermod.step_properties("vstart") and not brokermod.step_properties("gtest"),
+              f"only standalone units get PrivateNetwork ({brokermod.step_properties('standalone')})")
         print("crimson: a crimson build, crimson OSDs in a vstart test, teardown and crash checks that see crimson-osd")
         cq("submit", "-", inp="name: pcrim\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix, flavour: crimson, "
                               "cmake_args: ['-DTOYFLAG=on']}}\ntests:\n"

@@ -55,6 +55,13 @@ def build_dir_name(b):
         name += "-" + hashlib.sha1(b["opts"].encode()).hexdigest()[:8]
     return name
 
+
+def step_properties(kind):
+    """systemd properties of a test step's unit (root mode). A standalone script gets its own network namespace,
+    with only loopback: its hard-coded mon ports (127.0.0.1:7108...) then clash with no other copy of it, any
+    chat's, and need no lock (feature #9)."""
+    return ["--property=PrivateNetwork=yes"] if kind == "standalone" else []
+
 class Broker:
     def __init__(self, site):
         self.site = site
@@ -1523,7 +1530,9 @@ class Broker:
             self.set_waiting(a, f"the host's cluster limit ({self.site['max_clusters']} vstart clusters) is reached")
             return
         locks = []
-        if a["kind"] == "standalone":
+        if a["kind"] == "standalone" and not self.root_mode:
+            # root mode runs each standalone script in its own network namespace (PrivateNetwork=yes on its unit),
+            # so a fixed port can clash with nothing; dev mode has no units, so it locks the script's fixed ports
             locks = self.script_ports(b, spec)
             held = [p for p in locks if p in self.locked_ports]
             if held:
@@ -1681,7 +1690,7 @@ class Broker:
                     pass
                 p = os.path.dirname(p)
 
-    def spawn(self, uid, step_path, key, kind, ports, locks, alone=False, shared=False, as_root=False):
+    def spawn(self, uid, step_path, key, kind, ports, locks, alone=False, shared=False, as_root=False, props=()):
         u, g, name = self.user_ids(uid)
         unit = None
         cmd = [sys.executable, EXECUTOR, step_path]
@@ -1699,7 +1708,7 @@ class Broker:
             unit = f"cq-{kind}-{key[1]}-{int(now())}"
             cmd = ["systemd-run", "--quiet", "--wait", "--collect", "--pipe", f"--uid={u}", f"--gid={g}",
                    f"--slice=cq-{name}.slice", f"--unit={unit}",
-                   "--property=KillMode=control-group", "--setenv=CCACHE_UMASK=000", *cmd]
+                   "--property=KillMode=control-group", *props, "--setenv=CCACHE_UMASK=000", *cmd]
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
         for p in locks:
@@ -1866,7 +1875,8 @@ class Broker:
         self.db.x("UPDATE attempts SET status='running', summary=NULL, started=?, dir=?, sha=?, ports=? WHERE id=?",
                   now(), d, b["sha"] if b else None, jdump({"base": block, "locked": locks}), a["id"])
         self.db.x("UPDATE tests SET status='running' WHERE id=?", a["test_id"])
-        self.spawn(a["uid"], sp, key, "test", block, locks, alone=bool(a["alone"]), as_root=a["kind"] == "kvm")
+        self.spawn(a["uid"], sp, key, "test", block, locks, alone=bool(a["alone"]), as_root=a["kind"] == "kvm",
+                   props=step_properties(a["kind"]))
         self.running[key]["test_kind"] = a["kind"]
         return True
 

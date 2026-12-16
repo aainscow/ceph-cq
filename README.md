@@ -23,7 +23,7 @@ loop. See [DESIGN.md](DESIGN.md).
   - per-test status and history, re-runs, `flaky` detection, `--reset-history`;
   - a 0-tests-ran guard, skip names and reasons;
   - `expect: fail` with `script_from`, automatic base runs with a verdict;
-  - port locks, `alone`.
+  - a network namespace per standalone script (port locks in dev mode), `alone`.
 - **Debug services:** logs / cat / grep, `diff` (against the base run or another attempt), `env`; cores
   attributed to their step's own unit, with a backtrace; vstart `keep_on_fail`, `exec`, `release-cluster`.
 - **Sharing:** `hold`, `clean` (anyone's unheld logs, builds nothing needs), automatic cleanup under the disk

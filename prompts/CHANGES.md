@@ -96,3 +96,8 @@ handle: it is how the user tells which chat your work comes from. If yours isn't
   transcript, and follows later renames (your plans move with the name). Stop asking the user for the title.
 - Over ssh, read the title in your own shell and pass it as `--name`: `cq hello` prints the one-liner.
 - Ask the user to `/rename` the chat only when there is no title.
+
+## 2026-12-16 14:00 pitfalls: a network namespace per standalone script
+Each standalone test now runs in its own network namespace with only loopback, so two copies of a script with
+a hard-coded mon port (yours or another chat's) run at once without "Address already in use", and no longer
+wait for each other's port. A standalone script can't reach the network outside the host's loopback.
