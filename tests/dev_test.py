@@ -623,6 +623,41 @@ tests:
                            "builds: {b: {tree: toy, ref: fix}}\ntests: {x: {kind: shell, build: b, cmd: 'true', "
                            "known_cores: [{match: '(unclosed', tracker: 1}]}}\n", capture_output=True, text=True, env=ENV)
         check(r.returncode != 0 and "known_cores" in r.stderr, f"a bad known_cores regex is refused ({r.stderr.strip()[-80:]})")
+        print("alone: CPU used outside cq is waited for, sampled and reported (#12)")
+        try:
+            from cq import executor as exmod
+            snap = lambda t, busy, inside, procs: {"t": t, "busy": busy, "irq": 0.0, "inside": inside, "procs": procs}
+            d = exmod.outside_delta(snap(0, 10.0, 1.0, {1: (5.0, "falcon", False), 2: (1.0, "mine", True)}),
+                                    snap(2, 14.0, 2.0, {1: (6.0, "falcon", False), 2: (2.0, "mine", True)}))
+            check(abs(d["cores"] - 1.5) < 1e-6 and d["procs"] == {"falcon": 0.5},
+                  f"outside cores = host busy - cq's own, and cq's processes are not named ({d})")
+        except (ImportError, AttributeError) as e:
+            check(False, f"executor.outside_delta exists ({e!r})")
+        burner = subprocess.Popen([sys.executable, "-c", "open('/proc/self/comm','w').write('cqburn')\nwhile 1: pass"])
+        try:
+            time.sleep(1)
+            cq("submit", "-", inp="name: pocpu\nreview: {skip: dev}\ntests:\n"
+                                  "  rec: {kind: shell, cmd: 'sleep 12', alone: {max_outside_cpu: 64}}\n"
+                                  "  waits: {kind: shell, cmd: 'true', alone: {max_outside_cpu: 0.01, outside_cpu_wait: 6}}\n"
+                                  "  plain: {kind: shell, cmd: 'sleep 6', alone: true}\n")
+            t = wait_done("pocpu")
+        finally:
+            burner.kill()
+        sr, sw, sp = (t[n]["attempts"][-1]["summary"] or "" for n in ("rec", "waits", "plain"))
+        tsv = os.path.join(t["rec"]["attempts"][-1]["dir"], "outside-cpu.tsv")
+        rows = open(tsv).read() if os.path.exists(tsv) else ""
+        m = re.search(r"outside cq: mean ([\d.]+), peak ([\d.]+) cores", sr)
+        check(t["rec"]["status"] == "passed" and m and float(m.group(1)) >= 0.7 and "cqburn" in sr,
+              f"an alone step reports the mean and peak cores used outside cq, and the top process ({sr})")
+        check(rows.count("\n") >= 3 and "cqburn" in rows, f"outside-cpu.tsv has the samples ({rows[:200]!r})")
+        check(t["waits"]["status"] == "passed" and "busy" in sw and "0.01" in sw,
+              f"a step whose host never quiets runs after outside_cpu_wait, and says so ({sw})")
+        check("outside cq: mean" in sp, f"alone: true is sampled too ({sp})")
+        for bad in ("{max_outside_cpu: -1}", "{max_outside_cpu: 1, bogus: 2}", "{outside_cpu_wait: x}"):
+            r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pocpubad\nreview: {skip: dev}\n"
+                               f"tests: {{x: {{kind: shell, cmd: 'true', alone: {bad}}}}}\n", capture_output=True,
+                               text=True, env=ENV)
+            check(r.returncode != 0 and "alone" in r.stderr, f"alone: {bad} is refused ({r.stderr.strip()[-90:]})")
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)
