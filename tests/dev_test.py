@@ -59,6 +59,7 @@ def make_toy(d):
     os.makedirs(f"{d}/qa/standalone/conc")
     os.makedirs(f"{d}/qa/standalone/cwd")
     os.makedirs(f"{d}/qa/standalone/wrap")
+    os.makedirs(f"{d}/qa/suites")
     os.makedirs(f"{d}/src")
     files = {
         "CMakeLists.txt": "cmake_minimum_required(VERSION 3.10)\nproject(toy C)\n"
@@ -67,6 +68,7 @@ def make_toy(d):
                           "add_custom_target(gitver ALL COMMAND sh ${CMAKE_SOURCE_DIR}/gitver.sh ${CMAKE_SOURCE_DIR})\n"
                           "add_custom_target(broken ALL COMMAND sh -c \"test ! -f ${CMAKE_SOURCE_DIR}/BROKEN\")\n"
                           "if(WITH_CRIMSON)\nadd_executable(crimson-osd fake.c)\nendif()\n"
+                          "add_executable(ceph-osd toyosd.c)\n"
                           "enable_testing()\nadd_test(NAME t_ok COMMAND true)\n"
                           "add_test(NAME t_bug COMMAND sh -c \"test -f ${CMAKE_SOURCE_DIR}/FIXED\")\n",
         # what an old ceph GetGitRevisionDescription (before 9023446167a) takes as a detached checkout's commit:
@@ -91,14 +93,33 @@ int main(int c, char **v) {
   printf("x.cc:2: Skipped\nneeds a feature\n[  PASSED  ] 2 tests.\n[  SKIPPED ] 1 test, listed below:\n[  SKIPPED ] Suite.NeedsFeature\n"); return 0;
 }
 ''',
+        # an OSD for valgrind tests: runs until SIGTERM, then exits (so memcheck's leak check runs); leaks if asked
+        "toyosd.c": r'''#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static volatile sig_atomic_t stop;
+static void on_term(int s) { stop = 1; }
+void *keep;
+__attribute__((noinline)) void toy_leak(void) { void *p = malloc(64); memset(p, 1, 64); keep = p; keep = 0; }
+int main(int c, char **v) { signal(SIGTERM, on_term); if (getenv("TOY_VG_LEAK")) toy_leak(); while (!stop) pause(); return 0; }
+''',
+        "qa/valgrind.supp": "# the branch's suppressions (none in the toy)\n",
+        "qa/toy-leak.supp": "{\n   toy_leak\n   Memcheck:Leak\n   match-leak-kinds: definite\n   fun:malloc\n   fun:toy_leak\n   ...\n}\n",
+        "qa/suites/vg.yaml": "overrides:\n  ceph:\n    conf:\n      osd:\n        osd fast shutdown: false\n"
+                             "    valgrind:\n      osd: [--tool=memcheck, --leak-check=full]\n",
         # a vstart.sh that says how it was called (a crimson test's arguments), then fails, unless asked for an MDS:
         # then a fake cluster comes up, an OSD that leaves vstart's session (as ceph-osd does) and an MDS that stays
         # in it (as ceph-mds does), with a bin/ceph that says the OSD is up
         "src/vstart.sh": '#!/bin/bash\necho "toy vstart: $*"\n[ "${MDS:-0}" -gt 0 ] || exit 1\n'
                          'mkdir -p bin "$VSTART_DEST/out"; echo osd-log > "$VSTART_DEST/out/osd.0.log"\n'
                          'printf \'#!/bin/sh\\necho "{\\\\"num_up_osds\\\\": 1}"\\n\' > bin/ceph; chmod +x bin/ceph\n'
+                         # --valgrind_osd <tool>: as vstart.sh's run() does (prunb valgrind --tool=... <daemon> -f)
+                         'vg=; p=; for a in "$@"; do [ "$p" = --valgrind_osd ] && vg=$a; p=$a; done\n'
+                         'if [ -n "$vg" ]; then PATH=$PWD/bin:$PATH valgrind --tool="$vg" "$PWD/bin/ceph-osd" -i 0 '
+                         '-c "$VSTART_DEST/ceph.conf" -f </dev/null >/dev/null 2>&1 &\nelse\n'
                          'setsid perl -e \'$0 = shift; sleep 600\' "ceph-osd -i 0 -c $VSTART_DEST/ceph.conf" '
-                         '</dev/null >/dev/null 2>&1 &\n'
+                         '</dev/null >/dev/null 2>&1 &\nfi\n'
                          'perl -e \'$0 = shift; sleep 600\' "ceph-mds -i a -c $VSTART_DEST/ceph.conf" '
                          '</dev/null >/dev/null 2>&1 &\nexit 0\n',
         "qa/standalone/misc/pass.sh": '#!/bin/bash\nexport CEPH_MON="127.0.0.1:7999"\nTEST_ok() { echo fine; }\nTEST_ok\n',
@@ -658,6 +679,49 @@ tests:
                                f"tests: {{x: {{kind: shell, cmd: 'true', alone: {bad}}}}}\n", capture_output=True,
                                text=True, env=ENV)
             check(r.returncode != 0 and "alone" in r.stderr, f"alone: {bad} is refused ({r.stderr.strip()[-90:]})")
+        print("vstart daemons under valgrind, as teuthology runs them (feature #13)")
+        vgt = "{kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, "
+        here = 'workloads: [{type: shell, cmd: \'pgrep -af "valgrin[d] .*--xml=yes.*ceph-osd -i 0 -c $VSTART_DEST/"\'}]'
+        r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pvg\nreview: {skip: dev}\n"
+                           "builds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                           f"  clean: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, {here}}}\n"
+                           f"  leak: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, {here}}}\n"
+                           f"  supp: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, "
+                           f"valgrind_suppressions: qa/toy-leak.supp, {here}}}\n"
+                           f"  expect: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, "
+                           f"expect_valgrind_errors: true, {here}}}\n"
+                           f"  expnone: {vgt}valgrind: {{osd: [--tool=memcheck]}}, expect_valgrind_errors: true, {here}}}\n"
+                           f"  from: {vgt}valgrind_from: qa/suites/vg.yaml, env: {{TOY_VG_LEAK: 1}}, {here}}}\n",
+                           capture_output=True, text=True, env=ENV)
+        check(r.returncode == 0, f"a plan with valgrind options is accepted ({r.stderr.strip()[-120:]})")
+        if r.returncode == 0:
+            t = wait_done("pvg", timeout=300)
+            sm = {n: t[n]["attempts"][-1]["summary"] or "" for n in t}
+            check(t["clean"]["status"] == "passed",
+                  f"the OSD runs under valgrind with teuthology's args, and the OSD count sees it ({t['clean']['status']}: {sm['clean']})")
+            xml = os.path.join(t["clean"]["attempts"][-1]["dir"], "valgrind", "osd.0.log")
+            body = open(xml).read() if os.path.exists(xml) else ""
+            check("</valgrindoutput>" in body, f"the XML is kept, complete: the OSD was stopped with SIGTERM and exited ({xml})")
+            check(t["leak"]["status"] == "failed" and "osd.0" in sm["leak"] and "Leak_DefinitelyLost" in sm["leak"]
+                  and "toy_leak" in sm["leak"], f"a leak fails the test, naming daemon, kind and frame ({sm['leak']})")
+            v = json.loads(cq("--json", "show", "-v", "pvg"))
+            fl = next((x["attempts"][-1].get("failure") or "" for x in v["plan"]["tests"] if x["name"] == "leak"), "")
+            check("fun:toy_leak" in fl, f"the failure has valgrind's generated suppression ({fl[:150]!r})")
+            check(t["supp"]["status"] == "passed", f"valgrind_suppressions: the branch's file suppresses it ({sm['supp']})")
+            check(t["expect"]["status"] == "passed", f"expect_valgrind_errors: a leak passes ({sm['expect']})")
+            check(t["expnone"]["status"] == "failed" and "expected valgrind errors" in sm["expnone"],
+                  f"expect_valgrind_errors: no error fails ({sm['expnone']})")
+            lg = open(os.path.join(t["from"]["attempts"][-1]["dir"], "step.log")).read()
+            check(t["from"]["status"] == "failed" and "Leak_DefinitelyLost" in sm["from"] and "-o osd fast shutdown = false" in lg,
+                  f"valgrind_from: the yaml's valgrind args and conf are used ({sm['from']})")
+        for i, bad in enumerate(("{kind: shell, cmd: 'true', valgrind: {osd: [--tool=memcheck]}}",
+                                 f"{vgt}valgrind: {{rgw: [--tool=memcheck]}}, workloads: [{{type: shell, cmd: 'true'}}]}}",
+                                 f"{vgt}valgrind: {{osd: memcheck}}, workloads: [{{type: shell, cmd: 'true'}}]}}",
+                                 f"{vgt}expect_valgrind_errors: true, workloads: [{{type: shell, cmd: 'true'}}]}}")):
+            r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input=f"name: pvgbad{i}\nreview: {{skip: dev}}\n"
+                               f"builds: {{b: {{tree: toy, ref: fix}}}}\ntests: {{x: {bad}}}\n", capture_output=True,
+                               text=True, env=ENV)
+            check(r.returncode != 0 and "valgrind" in r.stderr, f"refused: {bad[:70]} ({r.stderr.strip()[-90:]})")
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)
