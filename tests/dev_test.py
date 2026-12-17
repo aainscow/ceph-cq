@@ -109,6 +109,7 @@ __attribute__((noinline)) void toy_leak(void) { for (int i = 0; i < 100; i++) { 
 int main(int c, char **v) {
   signal(SIGTERM, on_term);
   if (getenv("TOY_VG_LEAK")) toy_leak();
+  if (getenv("TOY_VG_SETENV")) setenv("TOY_SET", "1", 1);   /* as tcmalloc does at library init */
   for (int i = 1; i + 1 < c; i++) if (!strcmp(v[i], "-c")) {
     char r[4096]; strncpy(r, v[i + 1], sizeof(r) - 16); r[sizeof(r) - 16] = 0;
     char *sl = strrchr(r, '/'); strcpy(sl ? sl + 1 : r, "osd.ready"); FILE *f = fopen(r, "w"); if (f) fclose(f); }
@@ -734,6 +735,39 @@ tests:
                                f"builds: {{b: {{tree: toy, ref: fix}}}}\ntests: {{x: {bad}}}\n", capture_output=True,
                                text=True, env=ENV)
             check(r.returncode != 0 and "valgrind" in r.stderr, f"refused: {bad[:70]} ({r.stderr.strip()[-90:]})")
+        print("valgrind where libc's environment functions start with a breakpoint (msg 355): valgrind_env_shim")
+        import ctypes
+        _libc = ctypes.CDLL("libc.so.6")
+        patched = [n for n in ("setenv", "putenv", "clearenv")
+                   if ctypes.string_at(ctypes.cast(getattr(_libc, n), ctypes.c_void_p).value, 1) == b"\xcc"]
+        r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pvgenv\nreview: {skip: dev}\n"
+                           "builds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                           f"  shim: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, valgrind_env_shim: true, "
+                           f"env: {{TOY_VG_SETENV: 1}}, {here}}}\n"
+                           f"  plain: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_SETENV: 1}}, {here}}}\n",
+                           capture_output=True, text=True, env=ENV)
+        check(r.returncode == 0, f"valgrind_env_shim is accepted ({r.stderr.strip()[-120:]})")
+        if r.returncode == 0:
+            t = wait_done("pvgenv", timeout=300)
+            sm = {n: t[n]["attempts"][-1]["summary"] or "" for n in t}
+            check(t["shim"]["status"] == "passed" and "differs from QA" in sm["shim"],
+                  f"valgrind_env_shim: an OSD that calls setenv runs, and the summary says how it differs from QA "
+                  f"({t['shim']['status']}: {sm['shim']})")
+            w = open(os.path.join(t["shim"]["attempts"][-1]["dir"], "valgrind-bin", "valgrind")).read()
+            check("LD_PRELOAD=" in w and "vgenv.so" in w and "--run-libc-freeres=no" in w,
+                  "the wrapper preloads the shim and turns off libc's freeres")
+            if patched:
+                check(t["plain"]["status"] == "failed" and "SIGTRAP" in sm["plain"] and "valgrind_env_shim" in sm["plain"],
+                      f"without it, on this host ({', '.join(patched)} patched), the SIGTRAP fails the test and the "
+                      f"summary names the key ({sm['plain']})")
+            else:
+                check(t["plain"]["status"] == "passed", f"without it, on a host with a plain libc, setenv is fine ({sm['plain']})")
+        r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pvgenvbad\nreview: {skip: dev}\n"
+                           "builds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                           f"  x: {vgt}valgrind_env_shim: true, workloads: [{{type: shell, cmd: 'true'}}]}}\n",
+                           capture_output=True, text=True, env=ENV)
+        check(r.returncode != 0 and "valgrind_env_shim" in r.stderr, f"valgrind_env_shim without valgrind is refused "
+              f"({r.stderr.strip()[-90:]})")
         print("a cancelled vstart test leaves no cluster dir in the RAM dir (msg 324: 3 x 21G block files in /dev/shm)")
         cq("submit", "-", inp="name: pcancel\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
                               "  c: {kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, workloads: [{type: shell, cmd: 'sleep 120'}]}\n")
