@@ -46,6 +46,14 @@ class Step:
             to = False
         except subprocess.TimeoutExpired:
             rc, to = -15, True
+        except BaseException:           # a cancel (SIGTERM -> SystemExit): the command's session goes too
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, sig)
+                except ProcessLookupError:
+                    break
+                time.sleep(1)
+            raise
         # the step's whole session goes: daemons a test forgot (or a killed test's) must not outlive it
         for sig in (signal.SIGTERM, signal.SIGKILL) if to or not keep_session else ():
             try:
@@ -761,7 +769,36 @@ def valgrind_row(st, vg, t):
             "log_from": len(st.text()), "failure": "\n".join(lines)[:15000]}
 
 
+def vstart_dir(st):
+    s, t = st.s, st.s["test"]
+    base = s["cluster_disk_dir"] if t.get("disk") else s["cluster_ram_dir"]
+    return os.path.join(base, str(os.getuid()), f"a{s['attempt_id']}")
+
+
 def do_vstart(st):
+    """do_vstart_body, but a cancel or timeout (SIGTERM) still stops the cluster and removes its dir: in the RAM
+    dir, a cancelled test's OSD block files held /dev/shm (msg 324: 3 x 21G, no other cluster could start)."""
+    import signal as _sig
+
+    def on_term(*_):
+        raise SystemExit(143)
+    old_term = _sig.signal(_sig.SIGTERM, on_term)
+    try:
+        return do_vstart_body(st)
+    except SystemExit:
+        _sig.signal(_sig.SIGTERM, _sig.SIG_IGN)       # finish the cleanup: the unit's KILL comes later anyway
+        D = vstart_dir(st)
+        st.say("cancelled (SIGTERM): stopping the cluster and removing its dir")
+        try:
+            stop_cluster(st, D, term_wait=15)
+        finally:
+            shutil.rmtree(D, ignore_errors=True)
+        raise
+    finally:
+        _sig.signal(_sig.SIGTERM, old_term)
+
+
+def do_vstart_body(st):
     """A vstart cluster, workloads against it, a crash check after each, teardown. Cluster logs are kept (as
     out-logs.tgz) when anything failed."""
     import fcntl
@@ -769,8 +806,7 @@ def do_vstart(st):
     import tarfile
     s, t = st.s, st.s["test"]
     bdir = s["build_dir"]
-    base = s["cluster_disk_dir"] if t.get("disk") else s["cluster_ram_dir"]
-    D = os.path.join(base, str(os.getuid()), f"a{s['attempt_id']}")
+    D = vstart_dir(st)
     shutil.rmtree(D, ignore_errors=True)
     os.makedirs(D)
     conf = os.path.join(D, "ceph.conf")

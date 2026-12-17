@@ -1908,6 +1908,7 @@ class Broker:
             if r.get("cancelled"):
                 res["status"] = "cancelled"
             if key[0] == "a":
+                self.remove_cluster_dirs(key[1], r["uid"])
                 self.attribute_cores(r, res)
                 if res.get("status") == "passed":       # logs the executor kept in case a core failed the test
                     for f in res.get("drop_if_passed") or []:
@@ -1919,6 +1920,16 @@ class Broker:
                 self.finish_build(key[1], res, r)
             else:
                 self.finish_attempt(key[1], res)
+
+    def remove_cluster_dirs(self, aid, uid):
+        """A vstart attempt's cluster dir, once its step has ended: the executor removes it, but not when it was
+        killed (a SIGKILL, or a unit stopped before its handler ran), and in the RAM dir leftover OSD block files
+        starve every other cluster (msg 324)."""
+        for base in (self.site["cluster_ram_dir"], self.site.cluster_disk_dir):
+            d = os.path.join(base, str(uid), f"a{aid}")
+            if os.path.isdir(d):
+                shutil.rmtree(d, ignore_errors=True)
+                self.db.event("host", f"removed the cluster dir {d} its step left behind")
 
     def attribute_cores(self, r, res):
         """Cores this step produced. Root mode: the journal names the crashing process's unit, and each step has
