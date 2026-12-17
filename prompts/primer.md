@@ -189,6 +189,10 @@ not. The user reads your answers.
   `expect_valgrind_errors: true` (as rados/valgrind-leaks) fails it when there are none. A Release build has no
   debug info: valgrind's frames, and so the `fun:` lines a suppression matches, need RelWithDebInfo. Daemons
   are ~10x slower: the cluster start waits grow, but set your workloads' timeouts yourself.
+  A daemon killed by SIGTRAP inside libc's setenv/putenv/clearenv (at start, or in clearenv at exit) means the host's libc starts those functions
+  with a breakpoint (a tracing agent's uprobes), which valgrind executes; the summary says so. Then set
+  `valgrind_env_shim: true`: cq preloads its own setenv/putenv/clearenv and adds `--run-libc-freeres=no`, and the
+  summary says the run differs from QA (libc's exit-time frees are skipped; still-reachable libc blocks remain).
 - **`shell` and `kvm` tests need no build.**
 - **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
   `known-fail`. The site has its own list too.

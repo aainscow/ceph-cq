@@ -633,6 +633,20 @@ def do_tox(st):
 # PATH which drops vstart's arguments and runs teuthology's command line instead.
 VALGRIND_STOP = 1200            # teuthology's stop-daemons-timeout: the leak check runs only when a daemon exits
 VALGRIND_SLOW = 10              # how much slower daemons are under memcheck: cluster start waits grow by this
+LIBC_ENV_FUNCS = ("setenv", "putenv", "clearenv")
+VALGRIND_SHIM_NOTE = "env shim, no libc freeres: differs from QA"
+
+
+def libc_breakpoints():
+    """The libc environment functions whose first byte is an int3 in this process: a tracing agent's uprobes. The
+    kernel handles them natively; valgrind runs the int3 as a real SIGTRAP (valgrind_env_shim works around it)."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        return [n for n in LIBC_ENV_FUNCS
+                if ctypes.string_at(ctypes.cast(getattr(libc, n), ctypes.c_void_p).value, 1) == b"\xcc"]
+    except (OSError, AttributeError, ValueError):
+        return []
 
 
 def valgrind_config(st, t):
@@ -665,7 +679,7 @@ def valgrind_config(st, t):
     supp = os.path.join(src, t.get("valgrind_suppressions") or "qa/valgrind.supp")
     if not os.path.isfile(supp):
         raise RuntimeError(f"no suppressions file {supp} in the tree under test")
-    return {"types": types, "conf": conf, "supp": supp}
+    return {"types": types, "conf": conf, "supp": supp, "shim": bool(t.get("valgrind_env_shim"))}
 
 
 def valgrind_wrapper(st, vg):
@@ -679,6 +693,20 @@ def valgrind_wrapper(st, vg):
     os.makedirs(vdir, exist_ok=True)
     os.makedirs(bdir, exist_ok=True)
     q = lambda xs: " ".join(shlex.quote(x) for x in xs)
+    pre_env, vg_opts = "", ""
+    if vg.get("shim"):
+        cc = shutil.which("cc") or shutil.which("gcc")
+        if not cc:
+            raise RuntimeError("valgrind_env_shim: no C compiler (cc) on this host to build the shim")
+        so = os.path.join(bdir, "vgenv.so")
+        r = subprocess.run([cc, "-shared", "-fPIC", "-O2", "-o", so,
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "vgenv.c"), "-lpthread"],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"valgrind_env_shim: building the shim failed: {r.stderr.strip()[-500:]}")
+        pre_env = f"LD_PRELOAD={shlex.quote(so)}${{LD_PRELOAD:+:$LD_PRELOAD}} "
+        # glibc's __libc_freeres calls clearenv internally at exit, where the shim cannot interpose
+        vg_opts = "--run-libc-freeres=no "
     cases = []
     for typ, args in sorted(vg["types"].items()):
         xml = "--tool=memcheck" in args or "--tool=helgrind" in args
@@ -698,7 +726,7 @@ case "$typ" in
 {chr(10).join(cases)}
   *) exec "$@";;
 esac
-exec env OPENSSL_ia32cap='~0x1000000000000000' {shlex.quote(real)} --trace-children=no --child-silent-after-fork=yes \\
+exec env {pre_env}OPENSSL_ia32cap='~0x1000000000000000' {shlex.quote(real)} {vg_opts}--trace-children=no --child-silent-after-fork=yes \\
   '--soname-synonyms=somalloc=*tcmalloc*' "${{a[@]}}" "$o$typ.$id.log" --time-stamp=yes --vgdb=yes \\
   --exit-on-first-error=yes --error-exitcode=42 "${{t[@]}}" "$@"
 """
@@ -732,6 +760,16 @@ def valgrind_errors(vdir):
             sup = re.search(r"<rawtext>\s*<!\[CDATA\[(.*?)\]\]>\s*</rawtext>", e, re.S)
             errs.append({"daemon": d, "kind": kind, "what": html.unescape(what.group(1).strip()) if what else "",
                          "frames": frames, "suppression": sup.group(1).strip() if sup else ""})
+        for fs in re.findall(r"<fatal_signal>(.*?)</fatal_signal>", text, re.S):
+            sig = (re.search(r"<signame>(.*?)</signame>", fs) or [None, "a signal"])[1]
+            frames = []
+            for fr in re.findall(r"<frame>(.*?)</frame>", fs, re.S):
+                fn = re.search(r"<fn>(.*?)</fn>", fr, re.S)
+                obj = re.search(r"<obj>(.*?)</obj>", fr, re.S)
+                frames.append(html.unescape(fn.group(1) if fn else "???") +
+                              (f" ({os.path.basename(obj.group(1))})" if obj else ""))
+            errs.append({"daemon": d, "kind": "FatalSignal", "what": f"killed by {sig}", "signal": sig,
+                         "frames": frames, "suppression": ""})
         if "</valgrindoutput>" not in text:
             errs.append({"daemon": d, "kind": "Incomplete", "what": "the XML never closed: the daemon did not exit "
                          "(killed?), so its leak check never ran", "frames": [], "suppression": ""})
@@ -741,7 +779,7 @@ def valgrind_errors(vdir):
 def valgrind_row(st, vg, t):
     vdir = os.path.join(st.dir, "valgrind")
     errs = valgrind_errors(vdir)
-    real = [e for e in errs if e["kind"] != "Incomplete"]
+    real = [e for e in errs if e["kind"] not in ("Incomplete", "FatalSignal")]
     n_files = len([f for f in os.listdir(vdir) if f.endswith(".log")]) if os.path.isdir(vdir) else 0
     lines = []
     for e in errs:
@@ -757,13 +795,27 @@ def valgrind_row(st, vg, t):
     brief = "; ".join(f"{e['daemon']} {e['kind']} " + " < ".join(
         [n for n in (fr.split(" (")[0] for fr in e["frames"]) if not alloc.match(n)][:3] or e["frames"][:1])
         for e in errs[:3])
+    # a daemon killed by SIGTRAP inside libc's environment functions: their first byte is a breakpoint on this host
+    trap = next((e for e in errs if e.get("signal") == "SIGTRAP" and e["frames"]
+                 and e["frames"][0].split(" (")[0] in LIBC_ENV_FUNCS and "libc" in e["frames"][0]), None)
     if t.get("expect_valgrind_errors"):
-        ok = bool(real)
+        ok = bool(real) and not any(e["kind"] == "FatalSignal" for e in errs)
         summ = (f"{len(real)} valgrind error(s), as expected: {brief}" if ok else
                 f"expected valgrind errors and found none ({n_files} log(s))")
     else:
         ok = not errs
         summ = f"{len(errs)} valgrind error(s): {brief}" if errs else f"no valgrind errors ({n_files} log(s))"
+    if trap:
+        fn = trap["frames"][0].split(" (")[0]
+        hint = (f"{trap['daemon']} SIGTRAP in libc {fn}" +
+                ("" if vg.get("shim") else ": set valgrind_env_shim: true"))
+        summ = f"{hint}; {summ}"
+        lines.insert(0, f"{hint}. On this host libc's {', '.join(libc_breakpoints()) or fn} start with an int3 "
+                        "(a tracing agent's uprobes): the kernel handles it natively, valgrind executes it as a real "
+                        "SIGTRAP. valgrind_env_shim: true preloads a shim for setenv/putenv/clearenv and adds "
+                        "--run-libc-freeres=no.")
+    if vg.get("shim"):
+        summ += f"; {VALGRIND_SHIM_NOTE}"
     st.say(f"valgrind: {summ}")
     return {"name": "valgrind", "ok": ok, "timeout": False, "seconds": 0, "summary": summ,
             "log_from": len(st.text()), "failure": "\n".join(lines)[:15000]}
@@ -843,6 +895,13 @@ def do_vstart_body(st):
             vcmd += ["-o", f"{k} = {v}"]
         st.say(f"valgrind: {', '.join(f'{k} {v}' for k, v in sorted(vg['types'].items()))}; suppressions "
                f"{vg['supp']}; XML in {os.path.join(st.dir, 'valgrind')}")
+        bps = libc_breakpoints()
+        if vg["shim"]:
+            st.say(f"valgrind_env_shim: daemons get a setenv/putenv/clearenv shim and --run-libc-freeres=no "
+                   f"({VALGRIND_SHIM_NOTE}){'; libc here has breakpoints in ' + ', '.join(bps) if bps else ''}")
+        elif bps:
+            st.say(f"valgrind: libc's {', '.join(bps)} start with a breakpoint on this host; a daemon that calls them "
+                   "under valgrind dies with SIGTRAP (tcmalloc's init calls setenv): valgrind_env_shim: true avoids it")
     ceph = [os.path.join(bdir, "bin/ceph"), "-c", conf]
 
     def ceph_q(*args, timeout=30):
@@ -987,8 +1046,12 @@ def do_vstart_body(st):
     counts = {"ran": len(rows), "passed": sum(r["ok"] for r in rows), "failed": sum(not r["ok"] for r in rows),
               "failed_names": [r["name"] for r in rows if not r["ok"]]}
     if not up:
-        return {"status": "error", "summary": f"vstart did not come up ({n_up}/{nosd} OSDs)", "counts": counts,
-                "failure": excerpt_build(st.text())}
+        summ, fail = f"vstart did not come up ({n_up}/{nosd} OSDs)", excerpt_build(st.text())
+        if vg:
+            vr = valgrind_row(st, vg, t)
+            summ += f"; valgrind: {vr['summary']}"
+            fail = (vr["failure"] + "\n\n" + fail) if vr["failure"] else fail
+        return {"status": "error", "summary": summ, "counts": counts, "failure": fail}
     if not rows:
         return {"status": "error", "summary": "no workloads ran", "counts": counts}
     summ = "; ".join(f"{r['name']}: {'ok' if r['ok'] else 'FAIL'} ({r['summary'][:80]})" for r in rows)

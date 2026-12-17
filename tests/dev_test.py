@@ -692,19 +692,26 @@ tests:
                                text=True, env=ENV)
             check(r.returncode != 0 and "alone" in r.stderr, f"alone: {bad} is refused ({r.stderr.strip()[-90:]})")
         print("vstart daemons under valgrind, as teuthology runs them (feature #13)")
+        # a libc whose environment functions start with a breakpoint (a tracing agent's uprobes): under valgrind the
+        # toy OSD dies with SIGTRAP at exit (libc's freeres calls clearenv), so these tests need the shim there
+        import ctypes
+        _libc = ctypes.CDLL("libc.so.6")
+        patched = [n for n in ("setenv", "putenv", "clearenv")
+                   if ctypes.string_at(ctypes.cast(getattr(_libc, n), ctypes.c_void_p).value, 1) == b"\xcc"]
         vgt = "{kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, "
+        vgs = "valgrind_env_shim: true, " if patched else ""
         here = ('workloads: [{type: shell, cmd: \'for i in $(seq 60); do test -f $VSTART_DEST/osd.ready && break; sleep 1; done; '
                 'pgrep -af "valgrin[d] .*--xml=yes.*ceph-osd -i 0 -c $VSTART_DEST/"\'}]')
         r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pvg\nreview: {skip: dev}\n"
                            "builds: {b: {tree: toy, ref: fix}}\ntests:\n"
-                           f"  clean: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, {here}}}\n"
-                           f"  leak: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, {here}}}\n"
-                           f"  supp: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, "
+                           f"  clean: {vgt}{vgs}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, {here}}}\n"
+                           f"  leak: {vgt}{vgs}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, {here}}}\n"
+                           f"  supp: {vgt}{vgs}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, "
                            f"valgrind_suppressions: qa/toy-leak.supp, {here}}}\n"
-                           f"  expect: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, "
+                           f"  expect: {vgt}{vgs}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, env: {{TOY_VG_LEAK: 1}}, "
                            f"expect_valgrind_errors: true, {here}}}\n"
-                           f"  expnone: {vgt}valgrind: {{osd: [--tool=memcheck]}}, expect_valgrind_errors: true, {here}}}\n"
-                           f"  from: {vgt}valgrind_from: qa/suites/vg.yaml, env: {{TOY_VG_LEAK: 1}}, {here}}}\n",
+                           f"  expnone: {vgt}{vgs}valgrind: {{osd: [--tool=memcheck]}}, expect_valgrind_errors: true, {here}}}\n"
+                           f"  from: {vgt}{vgs}valgrind_from: qa/suites/vg.yaml, env: {{TOY_VG_LEAK: 1}}, {here}}}\n",
                            capture_output=True, text=True, env=ENV)
         check(r.returncode == 0, f"a plan with valgrind options is accepted ({r.stderr.strip()[-120:]})")
         if r.returncode == 0:
@@ -736,10 +743,6 @@ tests:
                                text=True, env=ENV)
             check(r.returncode != 0 and "valgrind" in r.stderr, f"refused: {bad[:70]} ({r.stderr.strip()[-90:]})")
         print("valgrind where libc's environment functions start with a breakpoint (msg 355): valgrind_env_shim")
-        import ctypes
-        _libc = ctypes.CDLL("libc.so.6")
-        patched = [n for n in ("setenv", "putenv", "clearenv")
-                   if ctypes.string_at(ctypes.cast(getattr(_libc, n), ctypes.c_void_p).value, 1) == b"\xcc"]
         r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pvgenv\nreview: {skip: dev}\n"
                            "builds: {b: {tree: toy, ref: fix}}\ntests:\n"
                            f"  shim: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, valgrind_env_shim: true, "

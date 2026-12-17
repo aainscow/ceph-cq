@@ -21,7 +21,8 @@ KINDS = {
                                                        "cluster_log_check", "log_ignorelist", "log_ignorelist_from",
                                                        "crimson", "crimson_smp", "objectstore", "vstart_args",
                                                        "valgrind", "valgrind_from", "valgrind_suppressions",
-                                                       "expect_valgrind_errors", "valgrind_stop_timeout"]},
+                                                       "expect_valgrind_errors", "valgrind_stop_timeout",
+                                                       "valgrind_env_shim"]},
 }
 OBJECTSTORES = ("bluestore", "memstore", "cyanstore", "seastore")    # vstart.sh --<name>
 CRIMSON_ONLY = ("cyanstore", "seastore")
@@ -149,8 +150,11 @@ def validate(spec):
                     raise PlanError(f"test {tname!r}: {k} is a path in the tree under test, e.g. "
                                     + ("qa/suites/rados/verify/validater/valgrind.yaml" if k == "valgrind_from"
                                        else "qa/valgrind.supp"))
+            if "valgrind_env_shim" in t and not isinstance(t["valgrind_env_shim"], bool):
+                raise PlanError(f"test {tname!r}: valgrind_env_shim is true or false")
             if not vg and not t.get("valgrind_from"):
-                for k in ("valgrind_suppressions", "expect_valgrind_errors", "valgrind_stop_timeout"):
+                for k in ("valgrind_suppressions", "expect_valgrind_errors", "valgrind_stop_timeout",
+                          "valgrind_env_shim"):
                     if k in t:
                         raise PlanError(f"test {tname!r}: {k} needs valgrind: or valgrind_from:")
             for i, w in enumerate(t["workloads"]):

@@ -124,3 +124,8 @@ of both kinds.
 `valgrind:` / `valgrind_from:` on vstart tests run daemons under valgrind with teuthology's command line and the
 branch's qa/valgrind.supp; any valgrind error fails the test (`expect_valgrind_errors: true` inverts it). See the
 primer's valgrind entry before checking a suppression or a leak fix.
+
+## 2026-12-17 20:00 primer: valgrind_env_shim
+On a host whose libc starts setenv/putenv/clearenv with a breakpoint, every daemon under valgrind dies with SIGTRAP
+at start; the summary now says so, and `valgrind_env_shim: true` on the vstart test works around it (the summary
+then says the run differs from QA).
