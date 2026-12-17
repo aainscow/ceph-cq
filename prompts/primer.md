@@ -76,6 +76,11 @@ sequence:                             # optional: cheap tests first, expensive o
   - `vstart`: a cluster plus gtest, io_sequence and shell workloads;
   - `shell`: the build's binaries and Python first; `$CQ_PORT_BASE` is a free port block of yours.
 - **Options on any test:** `timeout` (seconds), `alone: true` (the host to itself), `expect: fail`, `env: {...}`.
+- **Benchmarks:** an `alone` step can't stop processes outside cq (security agents, monitors, other users'
+  sessions). cq records the CPU they use while it runs: `outside-cpu.tsv` in the attempt dir, and the mean,
+  peak and top process in the summary (`cq show`). To wait for a quiet host first:
+  `alone: {max_outside_cpu: 0.5, outside_cpu_wait: 900}` (cores; seconds, after which it runs anyway and says
+  so), or `cq locked --max-outside-cpu 0.5 -- <cmd>`.
 
 ## cq questions your plan before it runs
 

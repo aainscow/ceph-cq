@@ -655,6 +655,8 @@ def cmd_locked(site, a):
         die("cq locked -- <command>")
     name = f"locked-{time.strftime('%m%d-%H%M%S', time.gmtime())}"
     t = {"kind": "shell", "cmd": " ".join(shq(c) for c in cmd), "alone": True, "timeout": a.timeout}
+    if a.max_outside_cpu is not None:
+        t["alone"] = {"max_outside_cpu": a.max_outside_cpu, "outside_cpu_wait": a.outside_cpu_wait}
     spec = {"name": name, "goal": f"ad-hoc command with the host to itself: {' '.join(cmd)[:80]}",
             "review": {"skip": "ad-hoc command (cq locked)"}, "tests": {"cmd": t}}
     if a.build:
@@ -676,6 +678,7 @@ def cmd_locked(site, a):
         sys.stdout.write(open(os.path.join(at["dir"], "step.log"), errors="replace").read())
     except (OSError, TypeError):
         pass
+    print(f"cq: {at['status']}: {at.get('summary') or ''}", file=sys.stderr)
     sys.exit(0 if at["status"] == "passed" else 1)
 
 
@@ -773,6 +776,9 @@ def main(argv=None):
     x = p("locked", cmd_locked, "run a command with the host to itself, wait, print its output")
     x.add_argument("--build", help="plan:build whose build dir to run in (default: no build)")
     x.add_argument("--timeout", type=int, default=3600)
+    x.add_argument("--max-outside-cpu", type=float, metavar="CORES",
+                   help="first wait until processes outside cq use fewer cores than this")
+    x.add_argument("--outside-cpu-wait", type=int, default=900, metavar="S", help="for at most this long (default 900)")
     x.add_argument("cmd", nargs=argparse.REMAINDER)
     p("plans", cmd_plans, "your plans")
     x = p("show", cmd_show, "a plan: builds, tests, statuses, history")

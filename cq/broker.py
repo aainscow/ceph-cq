@@ -1848,6 +1848,9 @@ class Broker:
                 "src_dir": os.path.dirname(bdir.rstrip("/")) if bdir else None,
                 "port_base": block, "timeout": int(spec.get("timeout", 3600)), "attempt_id": a["id"],
                 "cluster_ram_dir": self.site["cluster_ram_dir"], "cluster_disk_dir": self.site.cluster_disk_dir}
+        if a["alone"]:
+            # the executor waits for, and samples, CPU used outside cq (alone: {max_outside_cpu, outside_cpu_wait})
+            step["alone"] = spec["alone"] if isinstance(spec.get("alone"), dict) else {}
         if a["kind"] == "kvm":
             step["kvm"] = self.site["kvm"]
             if spec.get("kernel_build"):

@@ -877,6 +877,171 @@ def section_at(text, pos, n, before=False):
     return "\n".join(l[:300] for l in all_[a:b])
 
 
+# CPU used outside cq, for alone steps: cq empties the host of its own work, but other processes (security agents,
+# monitors, interactive sessions) keep running. "Inside cq" is every cq unit and the broker (by cgroup, in root mode;
+# in dev mode: this step's process tree); everything else, kernel threads included, is outside.
+CQ_CGROUP = re.compile(r"/cq-[^/]*\.slice/|/cq-broker\.service")
+OUTSIDE_EVERY = 5
+
+
+def cpu_snapshot():
+    """{t, busy, irq, inside, procs: {pid: (cpu_s, comm, inside)}}: the host's busy and irq CPU seconds (/proc/stat),
+    this step's own, and each process's (utime + stime)."""
+    tick = os.sysconf("SC_CLK_TCK")
+    with open("/proc/stat") as f:
+        v = [int(x) for x in f.readline().split()[1:]]
+    busy, irq = (v[0] + v[1] + v[2]) / tick, (v[5] + v[6]) / tick       # user nice system | irq softirq
+    me = os.getpid()
+    try:
+        with open("/proc/self/cgroup") as f:
+            mycg = f.read().strip().split("::")[-1]
+    except OSError:
+        mycg = ""
+    own_unit = bool(CQ_CGROUP.search(mycg + "/"))
+    procs, kids, raw = {}, {}, {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                st = f.read()
+            with open(f"/proc/{d}/cgroup") as f:
+                cg = f.read().strip().split("::")[-1]
+        except OSError:
+            continue
+        comm = st[st.index("(") + 1:st.rindex(")")]
+        x = st[st.rindex(")") + 2:].split()
+        pid, ppid = int(d), int(x[1])
+        raw[pid] = (int(x[11]) + int(x[12])) / tick, (int(x[13]) + int(x[14])) / tick   # own, reaped children
+        kids.setdefault(ppid, []).append(pid)
+        procs[pid] = [raw[pid][0], comm, bool(CQ_CGROUP.search(cg + "/"))]
+    tree, todo = set(), [me]
+    while todo:
+        p = todo.pop()
+        if p not in tree:
+            tree.add(p)
+            todo.extend(kids.get(p, []))
+    for p in tree:
+        if p in procs:
+            procs[p][2] = True
+    # every cq unit (cq.slice holds the per-user slices) and the broker; plus, when this step is not in a cq unit
+    # (dev mode), its own process tree, with what its finished children used
+    inside = 0.0
+    for cg in ("/cq.slice", "/system.slice/cq-broker.service"):
+        try:
+            with open(f"/sys/fs/cgroup{cg}/cpu.stat") as f:
+                inside += int(f.readline().split()[1]) / 1e6
+        except (OSError, ValueError, IndexError):
+            pass
+    if not own_unit:
+        inside += sum(sum(raw[p]) for p in tree if p in raw)
+    return {"t": time.time(), "busy": busy, "irq": irq, "inside": inside,
+            "procs": {p: tuple(v) for p, v in procs.items()}}
+
+
+def outside_delta(a, b):
+    """Cores used outside cq between two snapshots, and by which processes (by name)."""
+    dt = max(1e-6, b["t"] - a["t"])
+    cores = max(0.0, (b["busy"] - a["busy"]) - (b["inside"] - a["inside"])) / dt
+    by = {}
+    for pid, (c, comm, ins) in b["procs"].items():
+        old = a["procs"].get(pid)
+        if ins or not old or old[1] != comm:
+            continue
+        if c > old[0]:
+            by[comm] = by.get(comm, 0.0) + (c - old[0]) / dt
+    return {"cores": cores, "irq": max(0.0, b["irq"] - a["irq"]) / dt, "procs": by}
+
+
+def top_procs(by, n=3):
+    return ", ".join(f"{k} {v:.2f}" for k, v in sorted(by.items(), key=lambda kv: -kv[1])[:n] if v >= 0.01)
+
+
+class OutsideCpu:
+    """Waits (before an alone step) for the host to quiet, then samples it while the step runs."""
+
+    def __init__(self, st, opts):
+        self.st, self.opts, self.rows, self.by = st, opts or {}, [], {}
+        self.waited, self.quiet = 0.0, True
+        self.stop = __import__("threading").Event()
+        self.path = os.path.join(st.dir, "outside-cpu.tsv")
+
+    def wait_quiet(self):
+        lim = self.opts.get("max_outside_cpu")
+        if lim is None:
+            return
+        limit_s, t0 = float(self.opts.get("outside_cpu_wait", 900)), time.time()
+        self.st.say(f"alone: waiting until processes outside cq use under {lim} cores (up to {int(limit_s)} s)")
+        prev = cpu_snapshot()
+        while True:
+            time.sleep(OUTSIDE_EVERY)
+            cur = cpu_snapshot()
+            d = outside_delta(prev, cur)
+            prev = cur
+            self.waited = time.time() - t0
+            if d["cores"] < lim:
+                self.st.say(f"alone: outside cq {d['cores']:.2f} cores after {int(self.waited)} s; starting")
+                return
+            if self.waited >= limit_s:
+                self.quiet = False
+                self.busy_at_start = (d["cores"], top_procs(d["procs"]))
+                self.st.say(f"alone: outside cq still {d['cores']:.2f} cores ({top_procs(d['procs'])}) after "
+                            f"{int(self.waited)} s; starting anyway")
+                return
+
+    def start(self):
+        import threading
+        self.prev = cpu_snapshot()
+        with open(self.path, "w") as f:
+            f.write("utc\toutside_cores\tirq_cores\ttop_outside\n")
+        self.th = threading.Thread(target=self.loop, daemon=True)
+        self.th.start()
+
+    def sample(self):
+        cur = cpu_snapshot()
+        d = outside_delta(self.prev, cur)
+        dt = cur["t"] - self.prev["t"]
+        self.prev = cur
+        if dt < 0.05:
+            return
+        self.rows.append((dt, d["cores"]))
+        for k, v in d["procs"].items():
+            self.by[k] = self.by.get(k, 0.0) + v * dt
+        with open(self.path, "a") as f:
+            f.write(f"{time.strftime('%H:%M:%S', time.gmtime(cur['t']))}\t{d['cores']:.2f}\t{d['irq']:.2f}\t"
+                    f"{top_procs(d['procs'], 5)}\n")
+
+    def loop(self):
+        while not self.stop.wait(OUTSIDE_EVERY):
+            try:
+                self.sample()
+            except Exception as e:      # sampling must never fail the step
+                self.st.say(f"outside-cpu sampling: {e!r}")
+
+    def finish(self, r):
+        self.stop.set()
+        self.th.join(timeout=10)
+        try:
+            self.sample()
+        except Exception:
+            pass
+        total = sum(dt for dt, _ in self.rows)
+        mean = sum(dt * c for dt, c in self.rows) / total if total else 0.0
+        peak = max((c for _, c in self.rows), default=0.0)
+        top = top_procs({k: v / total for k, v in self.by.items()}) if total else ""
+        note = (f"outside cq: mean {mean:.2f}, peak {peak:.2f} cores" + (f" ({top})" if top else "")) if total \
+            else "outside cq: not sampled (the step was too short)"
+        if not self.quiet:
+            c, tp = self.busy_at_start
+            note += (f"; host still busy at start ({c:.2f} cores > max_outside_cpu "
+                     f"{self.opts['max_outside_cpu']} after {int(self.waited)} s)")
+        elif self.waited:
+            note += f"; waited {int(self.waited)} s for the host to quiet"
+        r["summary"] = f"{r.get('summary') or ''}; {note}".lstrip("; ")
+        r.setdefault("counts", {})["outside_cpu"] = {"mean": round(mean, 3), "peak": round(peak, 3), "top": top,
+                                                     "waited_s": int(self.waited), "quiet_at_start": self.quiet}
+
+
 KIND_FN = {"build": do_build, "shell": do_shell, "ctest": do_ctest, "gtest": do_gtest, "standalone": do_standalone,
            "vstart": do_vstart, "tox": do_tox, "kvm": do_kvm, "kbuild": do_kbuild}
 
@@ -884,6 +1049,11 @@ KIND_FN = {"build": do_build, "shell": do_shell, "ctest": do_ctest, "gtest": do_
 def main(path):
     st = Step(path)
     st.say(f"cq executor: {st.s['kind']} as uid {os.getuid()}")
+    oc = OutsideCpu(st, st.s.get("alone")) if st.s.get("alone") is not None else None
+    if oc:
+        oc.wait_quiet()
+        st.deadline = time.time() + st.s.get("timeout", 3600)     # the wait is not the step's time
+        oc.start()
     try:
         r = KIND_FN[st.s["kind"]](st)
     except Exception as e:  # the harness failed, not the test
@@ -891,6 +1061,8 @@ def main(path):
         st.log.write(traceback.format_exc())
         r = {"status": "error", "summary": f"executor error: {e!r}"[:300], "failure": st.tail()}
     r.setdefault("counts", {})
+    if oc:
+        oc.finish(r)
     with open(os.path.join(st.dir, "result.json.tmp"), "w") as f:
         json.dump(r, f)
     os.rename(os.path.join(st.dir, "result.json.tmp"), os.path.join(st.dir, "result.json"))

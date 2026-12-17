@@ -147,6 +147,16 @@ def validate(spec):
         if kind == "kvm" and t.get("cluster_log_check") and not t.get("cluster_log"):
             raise PlanError(f"test {tname!r}: cluster_log_check on a kvm test needs cluster_log: [<glob>] (where the "
                             "rig's cluster writes its cluster log, e.g. $CHAOS_DIR/out/cluster.mon.*.log)")
+        al = t.get("alone")
+        if isinstance(al, dict):
+            extra = set(al) - {"max_outside_cpu", "outside_cpu_wait"}
+            mo, ow = al.get("max_outside_cpu"), al.get("outside_cpu_wait", 900)
+            if extra or (mo is not None and (isinstance(mo, bool) or not isinstance(mo, (int, float)) or mo < 0)) or \
+                    isinstance(ow, bool) or not isinstance(ow, (int, float)) or ow < 0:
+                raise PlanError(f"test {tname!r}: alone is true, or {{max_outside_cpu: <cores, >= 0>, "
+                                f"outside_cpu_wait: <seconds, default 900>}}" + (f" (unknown: {sorted(extra)})" if extra else ""))
+        elif al not in (None, True, False):
+            raise PlanError(f"test {tname!r}: alone is true, or {{max_outside_cpu: <cores>, outside_cpu_wait: <seconds>}}")
         for j, kc in enumerate(t.get("known_cores") or []):
             if not isinstance(kc, dict) or not isinstance(kc.get("match"), str) or not kc.get("tracker"):
                 raise PlanError(f"test {tname!r} known_cores[{j}]: {{match: <regex on the core's backtrace>, "

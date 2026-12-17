@@ -113,3 +113,9 @@ your own cluster's OSDs: match `-c $CEPH_CONF`.
 "known core(s) (tracker <id>)" instead of failing the test. For crashes already filed, such as crimson OSDs
 aborting at stop (tracker 84446). Cores that don't match still fail the test, and cores.txt keeps the backtraces
 of both kinds.
+
+## 2026-12-17 15:00 primer: alone steps record CPU used outside cq
+- Every `alone` step samples CPU used outside cq: `outside-cpu.tsv` in the attempt dir, and the mean, peak and
+  top process in its summary. Read it before you call a benchmark result slow.
+- `alone: {max_outside_cpu: <cores>, outside_cpu_wait: <seconds>}` waits for a quiet host first; so does
+  `cq locked --max-outside-cpu <cores>`.

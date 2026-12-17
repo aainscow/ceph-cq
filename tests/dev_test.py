@@ -653,8 +653,8 @@ tests:
         check(t["waits"]["status"] == "passed" and "busy" in sw and "0.01" in sw,
               f"a step whose host never quiets runs after outside_cpu_wait, and says so ({sw})")
         check("outside cq: mean" in sp, f"alone: true is sampled too ({sp})")
-        for bad in ("{max_outside_cpu: -1}", "{max_outside_cpu: 1, bogus: 2}", "{outside_cpu_wait: x}"):
-            r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pocpubad\nreview: {skip: dev}\n"
+        for i, bad in enumerate(("{max_outside_cpu: -1}", "{max_outside_cpu: 1, bogus: 2}", "{outside_cpu_wait: x}")):
+            r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input=f"name: pocpubad{i}\nreview: {{skip: dev}}\n"
                                f"tests: {{x: {{kind: shell, cmd: 'true', alone: {bad}}}}}\n", capture_output=True,
                                text=True, env=ENV)
             check(r.returncode != 0 and "alone" in r.stderr, f"alone: {bad} is refused ({r.stderr.strip()[-90:]})")
