@@ -37,7 +37,7 @@ class Step:
         unless it timed out; the caller stops those daemons."""
         self.say(f"$ {cmd if shell else ' '.join(cmd)}   (in {cwd})")
         e = dict(os.environ)
-        e.update(env or {})
+        e.update({k: str(v) for k, v in (env or {}).items()})
         left = max(10, (timeout or self.deadline - time.time()))
         p = subprocess.Popen(cmd if not shell else ["bash", "-c", cmd], cwd=cwd, env=e, stdout=self.log,
                              stderr=subprocess.STDOUT, start_new_session=True)
@@ -79,7 +79,7 @@ def ceph_env(build_dir, extra=None):
         "PYTHONPATH": ":".join(pp),
         "CEPH_ROOT": src, "CEPH_LIB": f"{build_dir}/lib", "CEPH_BIN": f"{build_dir}/bin", "LOCALRUN": "yes",
     }
-    e.update(extra or {})
+    e.update({k: str(v) for k, v in (extra or {}).items()})    # env: {X: 1} in a plan is an int in YAML
     return e
 
 
@@ -619,6 +619,148 @@ def do_tox(st):
             "counts": counts, "failure": fail}
 
 
+# valgrind on vstart daemons, as teuthology runs them (qa/tasks/ceph_manager.py get_valgrind_args, ceph.py
+# valgrind_post). vstart.sh's run() starts each daemon type given --valgrind_<type> as
+# `valgrind --tool=<x> [valgrind_args] <daemon> ... -f`, finding valgrind on PATH: cq puts a wrapper first on that
+# PATH which drops vstart's arguments and runs teuthology's command line instead.
+VALGRIND_STOP = 1200            # teuthology's stop-daemons-timeout: the leak check runs only when a daemon exits
+VALGRIND_SLOW = 10              # how much slower daemons are under memcheck: cluster start waits grow by this
+
+
+def valgrind_config(st, t):
+    """None, or {"types": {type: [args]}, "conf": [(key, value)], "supp": path}."""
+    import yaml as _y
+    src = st.s.get("src_dir") or ""
+    types, conf = {}, []
+    if t.get("valgrind_from"):
+        path = os.path.join(src, t["valgrind_from"])
+        try:
+            docs = list(_y.safe_load_all(open(path)))
+        except (OSError, _y.YAMLError) as e:
+            raise RuntimeError(f"valgrind_from {t['valgrind_from']}: {e}")
+        for doc in docs:
+            ceph = ((doc or {}).get("overrides") or {}).get("ceph") or {}
+            for k, v in (ceph.get("valgrind") or {}).items():
+                types[k] = [str(x) for x in (v if isinstance(v, list) else [v])]
+            for sect, kv in (ceph.get("conf") or {}).items():
+                for k, v in (kv or {}).items():
+                    conf.append((sect, str(k), "true" if v is True else "false" if v is False else str(v)))
+        if not types:
+            raise RuntimeError(f"valgrind_from {t['valgrind_from']}: no overrides: ceph: valgrind: in it")
+    for k, v in (t.get("valgrind") or {}).items():
+        types[k] = list(v)
+    if not types:
+        return None
+    other = sorted(set(types) - {"mon", "osd", "mgr", "mds"})
+    if other:
+        raise RuntimeError(f"valgrind for {', '.join(other)}: cq runs mon, osd, mgr and mds under valgrind")
+    supp = os.path.join(src, t.get("valgrind_suppressions") or "qa/valgrind.supp")
+    if not os.path.isfile(supp):
+        raise RuntimeError(f"no suppressions file {supp} in the tree under test")
+    return {"types": types, "conf": conf, "supp": supp}
+
+
+def valgrind_wrapper(st, vg):
+    """Write <attempt>/valgrind-bin/valgrind; returns its directory (to go first on vstart's PATH)."""
+    import shlex
+    real = shutil.which("valgrind")
+    if not real:
+        raise RuntimeError("valgrind is not installed on this host")
+    vdir = os.path.join(st.dir, "valgrind")
+    bdir = os.path.join(st.dir, "valgrind-bin")
+    os.makedirs(vdir, exist_ok=True)
+    os.makedirs(bdir, exist_ok=True)
+    q = lambda xs: " ".join(shlex.quote(x) for x in xs)
+    cases = []
+    for typ, args in sorted(vg["types"].items()):
+        xml = "--tool=memcheck" in args or "--tool=helgrind" in args
+        pre = (["--num-callers=50"] if xml else []) + [f"--suppressions={vg['supp']}", "--gen-suppressions=all"] + \
+            (["--xml=yes"] if xml else [])
+        out_file = ("--xml-file=" if xml else "--log-file=") + vdir + "/"
+        cases.append(f"  {typ}) a=({q(pre)}); o={shlex.quote(out_file)}; t=({q(args)});;")
+    body = f"""#!/bin/bash
+# cq: vstart.sh's run() calls `valgrind --tool=<x> [valgrind_args] <daemon> ... -f`; run the daemon as teuthology's
+# get_valgrind_args does instead (qa/tasks/ceph_manager.py)
+while [ $# -gt 0 ] && [ "${{1#--}}" != "$1" ]; do shift; done
+id=; p=; for x in "$@"; do [ "$p" = -i ] && id=$x; p=$x; done
+case "$(basename "$1")" in
+  ceph-mon) typ=mon;; ceph-osd|crimson-osd) typ=osd;; ceph-mgr) typ=mgr;; ceph-mds) typ=mds;; *) typ=;;
+esac
+case "$typ" in
+{chr(10).join(cases)}
+  *) exec "$@";;
+esac
+exec env OPENSSL_ia32cap='~0x1000000000000000' {shlex.quote(real)} --trace-children=no --child-silent-after-fork=yes \\
+  '--soname-synonyms=somalloc=*tcmalloc*' "${{a[@]}}" "$o$typ.$id.log" --time-stamp=yes --vgdb=yes \\
+  --exit-on-first-error=yes --error-exitcode=42 "${{t[@]}}" "$@"
+"""
+    path = os.path.join(bdir, "valgrind")
+    with open(path, "w") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+    return bdir
+
+
+def valgrind_errors(vdir):
+    """[{daemon, kind, what, frames, suppression}] from memcheck's XML (teuthology's valgrind_post: any <error>
+    fails), plus an entry for a daemon whose XML never closed (killed: no leak check)."""
+    import glob as _g
+    import html
+    errs = []
+    for f in sorted(_g.glob(os.path.join(vdir, "*.log"))):
+        d = os.path.basename(f)[:-4]
+        text = open(f, errors="replace").read()
+        if "<valgrindoutput" not in text:
+            continue
+        for e in re.findall(r"<error>(.*?)</error>", text, re.S):
+            kind = (re.search(r"<kind>(.*?)</kind>", e) or [None, "?"])[1]
+            what = re.search(r"<(?:what|xwhat)>\s*(?:<text>)?(.*?)(?:</text>|</what>)", e, re.S)
+            frames = []
+            for fr in re.findall(r"<frame>(.*?)</frame>", e, re.S):
+                fn = re.search(r"<fn>(.*?)</fn>", fr, re.S)
+                obj = re.search(r"<obj>(.*?)</obj>", fr, re.S)
+                frames.append(html.unescape(fn.group(1) if fn else "???") +
+                              (f" ({os.path.basename(obj.group(1))})" if obj else ""))
+            sup = re.search(r"<rawtext>\s*<!\[CDATA\[(.*?)\]\]>\s*</rawtext>", e, re.S)
+            errs.append({"daemon": d, "kind": kind, "what": html.unescape(what.group(1).strip()) if what else "",
+                         "frames": frames, "suppression": sup.group(1).strip() if sup else ""})
+        if "</valgrindoutput>" not in text:
+            errs.append({"daemon": d, "kind": "Incomplete", "what": "the XML never closed: the daemon did not exit "
+                         "(killed?), so its leak check never ran", "frames": [], "suppression": ""})
+    return errs
+
+
+def valgrind_row(st, vg, t):
+    vdir = os.path.join(st.dir, "valgrind")
+    errs = valgrind_errors(vdir)
+    real = [e for e in errs if e["kind"] != "Incomplete"]
+    n_files = len([f for f in os.listdir(vdir) if f.endswith(".log")]) if os.path.isdir(vdir) else 0
+    lines = []
+    for e in errs:
+        lines.append(f"{e['daemon']}: {e['kind']}: {e['what']}")
+        lines += [f"    {fr}" for fr in e["frames"][:12]]
+        if e["suppression"]:
+            lines.append(e["suppression"])
+    with open(os.path.join(vdir, "errors.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    for l in lines[:200]:
+        st.log.write(f"  {l}\n")
+    alloc = re.compile(r"(malloc|calloc|realloc|memalign|posix_memalign|operator new|operator delete|free|tc_\w+)\b")
+    brief = "; ".join(f"{e['daemon']} {e['kind']} " + " < ".join(
+        [n for n in (fr.split(" (")[0] for fr in e["frames"]) if not alloc.match(n)][:3] or e["frames"][:1])
+        for e in errs[:3])
+    if t.get("expect_valgrind_errors"):
+        ok = bool(real)
+        summ = (f"{len(real)} valgrind error(s), as expected: {brief}" if ok else
+                f"expected valgrind errors and found none ({n_files} log(s))")
+    else:
+        ok = not errs
+        summ = f"{len(errs)} valgrind error(s): {brief}" if errs else f"no valgrind errors ({n_files} log(s))"
+    st.say(f"valgrind: {summ}")
+    return {"name": "valgrind", "ok": ok, "timeout": False, "seconds": 0, "summary": summ,
+            "log_from": len(st.text()), "failure": "\n".join(lines)[:15000]}
+
+
 def do_vstart(st):
     """A vstart cluster, workloads against it, a crash check after each, teardown. Cluster logs are kept (as
     out-logs.tgz) when anything failed."""
@@ -647,6 +789,24 @@ def do_vstart(st):
     vcmd += [str(a) for a in t.get("vstart_args") or []]
     for o in t.get("options") or []:
         vcmd += ["-o", o]
+    vg = valgrind_config(st, t)
+    slow = 1
+    if vg:
+        slow = VALGRIND_SLOW
+        venv["PATH"] = valgrind_wrapper(st, vg) + ":" + venv.get("PATH", os.environ.get("PATH", ""))
+        for typ in sorted(vg["types"]):
+            vcmd += [f"--valgrind_{typ}", "memcheck"]
+        merged = {}
+        for sect, k, v in vg["conf"]:
+            # vstart.sh puts -o settings in every section; the per-section options of the ceph task's conf are
+            # daemon options, so that is what they mean (a key in two sections: the later one wins, as logged)
+            if k in merged and merged[k] != v:
+                st.say(f"valgrind_from conf: {k} = {v} ([{sect}]) replaces {merged[k]}")
+            merged[k] = v
+        for k, v in merged.items():
+            vcmd += ["-o", f"{k} = {v}"]
+        st.say(f"valgrind: {', '.join(f'{k} {v}' for k, v in sorted(vg['types'].items()))}; suppressions "
+               f"{vg['supp']}; XML in {os.path.join(st.dir, 'valgrind')}")
     ceph = [os.path.join(bdir, "bin/ceph"), "-c", conf]
 
     def ceph_q(*args, timeout=30):
@@ -669,10 +829,10 @@ def do_vstart(st):
                 pass
             fcntl.flock(lf, fcntl.LOCK_EX)
             # the cluster's daemons outlive vstart.sh; stop_cluster stops them (by -c D/ceph.conf)
-            rc, to = st.run(vcmd, cwd=bdir, env=venv, timeout=1200, keep_session=True)
+            rc, to = st.run(vcmd, cwd=bdir, env=venv, timeout=1200 * min(slow, 3), keep_session=True)
             if rc == 0:
                 # vstart can report success with OSDs that never joined (the cephx start-up race)
-                for _ in range(24):
+                for _ in range(24 * slow):
                     try:
                         n_up = json.loads(ceph_q("osd", "stat", "-f", "json") or "{}").get("num_up_osds", 0)
                     except ValueError:
@@ -684,7 +844,7 @@ def do_vstart(st):
         if up:
             break
         st.say(f"vstart rc={rc}, {n_up}/{nosd} OSDs up; restarting the cluster (attempt {attempt + 1})")
-        stop_cluster(st, D)
+        stop_cluster(st, D, term_wait=60 if not vg else 300)
         time.sleep(20)
     rows = []
     seen = set()
@@ -773,7 +933,11 @@ def do_vstart(st):
             os.remove(os.path.join(st.dir, "cluster.json"))
         except OSError:
             pass
-    stop_cluster(st, D)
+    stop_cluster(st, D, term_wait=90 if not vg else int(t.get("valgrind_stop_timeout", VALGRIND_STOP)))
+    if vg and up:
+        rows.append(valgrind_row(st, vg, t))
+        rows[-1]["log_to"] = len(st.text())
+        ok = bool(rows) and all(r["ok"] for r in rows)
     out = os.path.join(D, "out")
     if os.path.isdir(out):
         # kept even when the workloads passed: a core at stop (seen only by the broker, afterwards) still fails the
@@ -795,8 +959,8 @@ def do_vstart(st):
     fail = None
     if not ok:
         r = next(r for r in rows if not r["ok"])
-        fail = f"workload {r['name']}: {r['summary']}\n" + "\n".join(
-            st.text()[r["log_from"]:r.get("log_to")].splitlines()[-30:])
+        fail = f"workload {r['name']}: {r['summary']}\n" + (r.get("failure") or "\n".join(
+            st.text()[r["log_from"]:r.get("log_to")].splitlines()[-30:]))
     return {"status": "passed" if ok else ("timeout" if any(r["timeout"] and not r["ok"] for r in rows) else "failed"),
             "summary": summ, "counts": counts, "failure": fail, "drop_if_passed": ["out-logs.tgz"]}
 
@@ -810,7 +974,7 @@ def parse_minutes(v):
     return min(float(m.group(1)) * (60 if m.group(2) == "h" else 1), 240)
 
 
-def stop_cluster(st, D):
+def stop_cluster(st, D, term_wait=90):
     """Stop the cluster in D: its daemons are the ones started with -c D/ceph.conf. FUSE clients first (a mount
     under D keeps the teardown waiting: v1, 2026-11-24)."""
     rD = os.path.realpath(D)
@@ -823,7 +987,7 @@ def stop_cluster(st, D):
     uid = str(os.getuid())
     subprocess.run(["pkill", "-KILL", "-u", uid, "-f", rf"(ceph|rbd)-fuse .*-c {re.escape(D)}/ceph\.conf"])
     pat = rf"(ceph-(mon|osd|mgr|mds)|crimson-osd) .*-c {re.escape(D)}/ceph\.conf"
-    for sig, wait in (("-TERM", 90), ("-KILL", 15)):
+    for sig, wait in (("-TERM", term_wait), ("-KILL", 15)):
         if subprocess.run(["pgrep", "-u", uid, "-f", pat], capture_output=True).returncode != 0:
             break
         subprocess.run(["pkill", sig, "-u", uid, "-f", pat])
@@ -842,8 +1006,10 @@ def cluster_check(D, nosd, seen):
     out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-af", pat], capture_output=True, text=True).stdout
     # only the daemons themselves: not the ceph-run shell wrapper vstart runs a crimson OSD under (its command line
     # names the OSD too), nor a --mkfs run of the next OSD
+    # a daemon under valgrind: the command line starts with valgrind (its process is memcheck-amd64-linux)
     up = sum(1 for l in out.splitlines() if len(l.split()) > 1 and
-             re.fullmatch(r"(ceph|crimson)-osd", os.path.basename(l.split()[1])) and "--mkfs" not in l.split())
+             (re.fullmatch(r"(ceph|crimson)-osd", os.path.basename(l.split()[1])) or
+              os.path.basename(l.split()[1]) == "valgrind") and "--mkfs" not in l.split())
     asserts = []
     for p in glob.glob(os.path.join(D, "out", "*.log")):
         b = os.path.basename(p)

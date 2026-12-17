@@ -172,6 +172,23 @@ not. The user reads your answers.
   own (several GB), so share one per commit.
   Crimson needs build packages a classic build doesn't (seastar's hwloc, GnuTLS and others): if cmake stops in
   seastar with "Could NOT find ...", install the `with crimson` BuildRequires from ceph.spec.in with `cq pkg`.
+- **valgrind (vstart):** daemons run under valgrind as teuthology's rados/verify runs them:
+  ```yaml
+  vg:
+    kind: vstart
+    build: rwdi              # cmake_args: [-DCMAKE_BUILD_TYPE=RelWithDebInfo], as QA packages are built
+    valgrind_from: qa/suites/rados/verify/validater/valgrind.yaml   # its overrides.ceph.valgrind and .conf
+    # or: valgrind: {mon: [--tool=memcheck, --leak-check=full, --show-reachable=yes], osd: [--tool=memcheck]}
+    # valgrind_suppressions: qa/valgrind.supp   (the default: the file in the commit under test)
+    workloads: [{type: shell, cmd: 'bin/rados -p rbd bench 30 write', timeout: 3600}]
+  ```
+  Each listed daemon gets teuthology's exact valgrind command line; the XML goes to `valgrind/<daemon>.log` in
+  the attempt dir. At the end the daemons get SIGTERM and up to `valgrind_stop_timeout` (1200 s) to exit,
+  because the leak check only runs at exit. Any valgrind error fails the test: the summary names the daemon,
+  kind and frames, and `cq show -v` (and `valgrind/errors.txt`) has valgrind's generated suppression.
+  `expect_valgrind_errors: true` (as rados/valgrind-leaks) fails it when there are none. A Release build has no
+  debug info: valgrind's frames, and so the `fun:` lines a suppression matches, need RelWithDebInfo. Daemons
+  are ~10x slower: the cluster start waits grow, but set your workloads' timeouts yourself.
 - **`shell` and `kvm` tests need no build.**
 - **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
   `known-fail`. The site has its own list too.

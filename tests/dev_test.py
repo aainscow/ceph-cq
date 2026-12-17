@@ -95,14 +95,25 @@ int main(int c, char **v) {
 ''',
         # an OSD for valgrind tests: runs until SIGTERM, then exits (so memcheck's leak check runs); leaks if asked
         "toyosd.c": r'''#include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 static volatile sig_atomic_t stop;
 static void on_term(int s) { stop = 1; }
-void *keep;
-__attribute__((noinline)) void toy_leak(void) { void *p = malloc(64); memset(p, 1, 64); keep = p; keep = 0; }
-int main(int c, char **v) { signal(SIGTERM, on_term); if (getenv("TOY_VG_LEAK")) toy_leak(); while (!stop) pause(); return 0; }
+void *volatile keep;     /* volatile: an optimized build must not drop the mallocs */
+/* many blocks: one lost pointer can linger in a register and count as reachable at exit */
+__attribute__((noinline)) void toy_leak(void) { for (int i = 0; i < 100; i++) { void *p = malloc(64); memset(p, 1, 64); keep = p; } keep = 0; }
+/* sleep, not pause: a SIGTERM landing between the test and pause() would be lost (valgrind makes that likely) */
+/* <conf dir>/osd.ready once running (valgrind can take seconds to reach main): the test waits for it */
+int main(int c, char **v) {
+  signal(SIGTERM, on_term);
+  if (getenv("TOY_VG_LEAK")) toy_leak();
+  for (int i = 1; i + 1 < c; i++) if (!strcmp(v[i], "-c")) {
+    char r[4096]; strncpy(r, v[i + 1], sizeof(r) - 16); r[sizeof(r) - 16] = 0;
+    char *sl = strrchr(r, '/'); strcpy(sl ? sl + 1 : r, "osd.ready"); FILE *f = fopen(r, "w"); if (f) fclose(f); }
+  while (!stop) sleep(1);
+  return 0; }
 ''',
         "qa/valgrind.supp": "# the branch's suppressions (none in the toy)\n",
         "qa/toy-leak.supp": "{\n   toy_leak\n   Memcheck:Leak\n   match-leak-kinds: definite\n   fun:malloc\n   fun:toy_leak\n   ...\n}\n",
@@ -681,7 +692,8 @@ tests:
             check(r.returncode != 0 and "alone" in r.stderr, f"alone: {bad} is refused ({r.stderr.strip()[-90:]})")
         print("vstart daemons under valgrind, as teuthology runs them (feature #13)")
         vgt = "{kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, "
-        here = 'workloads: [{type: shell, cmd: \'pgrep -af "valgrin[d] .*--xml=yes.*ceph-osd -i 0 -c $VSTART_DEST/"\'}]'
+        here = ('workloads: [{type: shell, cmd: \'for i in $(seq 60); do test -f $VSTART_DEST/osd.ready && break; sleep 1; done; '
+                'pgrep -af "valgrin[d] .*--xml=yes.*ceph-osd -i 0 -c $VSTART_DEST/"\'}]')
         r = subprocess.run([*CQ, "--name", NAME, "submit", "-"], input="name: pvg\nreview: {skip: dev}\n"
                            "builds: {b: {tree: toy, ref: fix}}\ntests:\n"
                            f"  clean: {vgt}valgrind: {{osd: [--tool=memcheck, --leak-check=full]}}, {here}}}\n"

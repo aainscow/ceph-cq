@@ -119,3 +119,8 @@ of both kinds.
   top process in its summary. Read it before you call a benchmark result slow.
 - `alone: {max_outside_cpu: <cores>, outside_cpu_wait: <seconds>}` waits for a quiet host first; so does
   `cq locked --max-outside-cpu <cores>`.
+
+## 2026-12-17 17:00 primer: vstart daemons under valgrind
+`valgrind:` / `valgrind_from:` on vstart tests run daemons under valgrind with teuthology's command line and the
+branch's qa/valgrind.supp; any valgrind error fails the test (`expect_valgrind_errors: true` inverts it). See the
+primer's valgrind entry before checking a suppression or a leak fix.

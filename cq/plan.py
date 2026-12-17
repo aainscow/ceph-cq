@@ -19,11 +19,14 @@ KINDS = {
     "vstart": {"required": ["workloads"], "optional": ["mons", "osds", "mgrs", "mdss", "disk", "pools", "commands",
                                                        "options", "retries", "env", "keep_on_fail",
                                                        "cluster_log_check", "log_ignorelist", "log_ignorelist_from",
-                                                       "crimson", "crimson_smp", "objectstore", "vstart_args"]},
+                                                       "crimson", "crimson_smp", "objectstore", "vstart_args",
+                                                       "valgrind", "valgrind_from", "valgrind_suppressions",
+                                                       "expect_valgrind_errors", "valgrind_stop_timeout"]},
 }
 OBJECTSTORES = ("bluestore", "memstore", "cyanstore", "seastore")    # vstart.sh --<name>
 CRIMSON_ONLY = ("cyanstore", "seastore")
 WORKLOADS = {"gtest": ["binary"], "io_sequence": [], "shell": ["cmd"]}
+VALGRIND_DAEMONS = ("mon", "osd", "mgr", "mds")    # vstart.sh --valgrind_<type>
 COMMON = ["kind", "build", "timeout", "expect", "compare_with", "alone", "priority", "why", "known_cores"]
 NO_BUILD_OK = ("shell", "kvm")
 
@@ -111,7 +114,9 @@ def validate(spec):
                 raise PlanError(f"test {tname!r} ({kind}) needs {r!r}")
         unknown = set(t) - set(COMMON) - set(KINDS[kind]["required"]) - set(KINDS[kind]["optional"])
         if unknown:
-            raise PlanError(f"test {tname!r}: unknown keys {sorted(unknown)}")
+            raise PlanError(f"test {tname!r}: unknown keys {sorted(unknown)}" +
+                            (" (valgrind runs daemons of kind: vstart tests)" if any("valgrind" in k for k in unknown)
+                             else ""))
         if t.get("expect", "pass") not in ("pass", "fail"):
             raise PlanError(f"test {tname!r}: expect is pass or fail")
         cw = t.get("compare_with")
@@ -131,6 +136,23 @@ def validate(spec):
             va = t.get("vstart_args")
             if va is not None and (not isinstance(va, list) or not all(isinstance(x, str) and x for x in va)):
                 raise PlanError(f"test {tname!r}: vstart_args is a list of vstart.sh arguments, e.g. [--msgr2]")
+            vg = t.get("valgrind")
+            if vg is not None and not (isinstance(vg, dict) and vg and set(vg) <= set(VALGRIND_DAEMONS) and all(
+                    isinstance(a, list) and a and all(isinstance(x, str) and x.startswith("--") for x in a)
+                    for a in vg.values())):
+                raise PlanError(f"test {tname!r}: valgrind is {{<daemon type>: [<valgrind args>]}} for types "
+                                f"{', '.join(VALGRIND_DAEMONS)}, as the ceph task's, e.g. "
+                                "{mon: [--tool=memcheck, --leak-check=full], osd: [--tool=memcheck]}")
+            for k in ("valgrind_from", "valgrind_suppressions"):
+                if t.get(k) is not None and not (isinstance(t[k], str) and t[k] and not t[k].startswith("/")
+                                                 and ".." not in t[k].split("/")):
+                    raise PlanError(f"test {tname!r}: {k} is a path in the tree under test, e.g. "
+                                    + ("qa/suites/rados/verify/validater/valgrind.yaml" if k == "valgrind_from"
+                                       else "qa/valgrind.supp"))
+            if not vg and not t.get("valgrind_from"):
+                for k in ("valgrind_suppressions", "expect_valgrind_errors", "valgrind_stop_timeout"):
+                    if k in t:
+                        raise PlanError(f"test {tname!r}: {k} needs valgrind: or valgrind_from:")
             for i, w in enumerate(t["workloads"]):
                 wt = w.get("type") if isinstance(w, dict) else None
                 if wt not in WORKLOADS:
