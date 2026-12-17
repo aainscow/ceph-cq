@@ -168,12 +168,12 @@ def ensure_mirror(st, mirror, source):
 
 def do_kbuild(st):
     """A kernel for the KVM rig, from a ref of a kernel tree (site trees with kernel: true), with the rig's own
-    kbuild.sh: configured, built, its modules installed and registered as /kport/kernels/<id>, where the rig's
+    kbuild.sh: configured, built, its modules installed and registered as <kvm.kernels>/<id>, where the rig's
     scripts find it by K=<id>. The id names the commit and the flavour, so a kernel built once is reused."""
     s = st.s
     tree, rig = s["tree_cfg"], s["kvm"]
     kid = s["kernel_id"]
-    kdir = os.path.join(rig.get("kernels", "/kport/kernels"), kid)
+    kdir = os.path.join(rig.get("kernels", "/var/lib/cq/kernels"), kid)
     if os.path.isdir(kdir) and os.listdir(kdir):
         return {"status": "passed", "summary": f"kernel {kid} already built ({kdir})", "path": kid}
     top = s["build_path"]

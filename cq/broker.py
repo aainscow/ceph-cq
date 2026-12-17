@@ -1729,7 +1729,7 @@ class Broker:
                            "AND path IS NOT NULL AND (uid=? OR shared=1) AND id!=? AND coalesce(opts,'')=?",
                            b["tree"], b["sha"], b["flavour"], b["uid"], b["id"], b.get("opts") or "")
         if same and (os.path.exists(same["path"]) or (tree.get("kernel") and os.path.isdir(
-                os.path.join((self.site.get("kvm") or {}).get("kernels", "/kport/kernels"), same["path"])))):
+                os.path.join((self.site.get("kvm") or {}).get("kernels", "/var/lib/cq/kernels"), same["path"])))):
             self.db.x("UPDATE builds SET status='ready', path=?, summary=?, built=?, deleted=0 WHERE id=?", same["path"],
                       f"reused {same['path']}", now(), b["id"])
             return False
@@ -2124,7 +2124,7 @@ class Broker:
             if tree.get("external_build") and b["path"] == tree["external_build"]:
                 continue        # never delete an external tree
             if tree.get("kernel"):
-                continue        # a registered rig kernel (/kport/kernels/<id>): the rig manages those
+                continue        # a registered rig kernel (<kvm.kernels>/<id>): the rig manages those
             # a path shared by several build rows: every one of them must be free, deleted rows too (a queued test
             # on a deleted row would reuse this dir, or rebuild it here), and rows of the same commit that may reuse it
             others = self.db.q("SELECT * FROM builds WHERE id!=? AND (path=? OR (tree=? AND sha=? AND flavour=? AND "

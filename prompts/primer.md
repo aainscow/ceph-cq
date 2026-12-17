@@ -103,7 +103,7 @@ not. The user reads your answers.
   time.
 
   ```yaml
-  k: {kind: kvm, cmd: 'chaos/chaos-cluster.sh start && chaos/runZ.sh', env: {CHAOS_DIR: /kport/chaos-x},
+  k: {kind: kvm, cmd: 'chaos/chaos-cluster.sh start && chaos/runZ.sh', env: {CHAOS_DIR: /srv/chaos-x},
       cleanup: 'chaos/chaos-cluster.sh stop', harness_ref: cq-in/KERNEL/my-harness, timeout: 14400}
   ```
 

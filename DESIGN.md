@@ -94,7 +94,7 @@ submitted it.
   everyone else; it preempts only up to that user's share unless the site marks the user `urgent-ok`.
 - **The resource governor** for everything users share:
   - CPU slots (build -j, ctest -j);
-  - RAM and the /extra disk floor;
+  - RAM and the data disk floor;
   - port ranges, handed to each test (a per-attempt base port, plus the port locks for hard-coded standalone
     ports);
   - vstart cluster slots;
@@ -118,7 +118,7 @@ submitted it.
 
 **Executors (as the user)**
 - Run one step: the build, test or workload. They own the user's trees and worktrees (under the user's home
-  or a per-user directory on /extra) and write artifacts to `runs/<user>/<attempt>/`, readable by that user only.
+  or a per-user directory on the data disk) and write artifacts to `runs/<user>/<attempt>/`, readable by that user only.
 - The debug services (§6) read artifacts with the caller's own permissions, so user B cannot `cq logs grep`
   user A's runs. The broker shows other users' work in `cq top` as metadata only: name, test, status,
   resources held.

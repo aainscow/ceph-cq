@@ -48,18 +48,18 @@ it. Without root, run `bin/cq-broker` as one shared user ("shared-identity" mode
 ## site.yaml
 
 ```yaml
-root: /extra/cq
+root: /srv/cq
 max_steps: 4
 max_build_jobs: 32
 min_free_gb: 15
 trees:
   main:
-    repo: /extra/ceph            # refs are resolved and checked out (worktrees) from here
+    repo: /srv/ceph             # refs are resolved and checked out (worktrees) from here
     toolchain: gcc13             # ccache is shared per toolchain
     env_script: /opt/rh/gcc-toolset-13/enable
     cmake_args: [-DCMAKE_BUILD_TYPE=Release, -DWITH_CCACHE=ON, -DWITH_RADOSGW=OFF, -DWITH_MGR_DASHBOARD_FRONTEND=OFF]
   existing:
-    external_build: /extra/ceph/build   # an existing build, used as-is at its HEAD (ref '@build')
+    external_build: /srv/ceph/build    # an existing build, used as-is at its HEAD (ref '@build')
     build: false
 ```
 
