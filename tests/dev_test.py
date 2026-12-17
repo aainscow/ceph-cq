@@ -793,6 +793,34 @@ tests:
             left = subprocess.run(["pgrep", "-f", f"ceph-(osd|md[s]) -i . -c {cd}/"], capture_output=True, text=True).stdout
             check(not os.path.exists(cd) and not left.strip(),
                   f"after cq cancel, the cluster dir is gone and its daemons stopped ({os.listdir(cd) if os.path.exists(cd) else 'gone'}, {left.split()})")
+        print("a RAM-dir cluster's OSD block files fit the RAM dir (msg 324: a 4 MiB rados bench filled /dev/shm)")
+        cq("submit", "-", inp="name: pshm\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              "  capped: {kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, workloads: [{type: shell, cmd: 'true'}]}\n"
+                              "  own: {kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, options: ['bluestore_block_size = 1G'], "
+                              "workloads: [{type: shell, cmd: 'true'}]}\n"
+                              "  ondisk: {kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, disk: true, "
+                              "workloads: [{type: shell, cmd: 'true'}]}\n")
+        t = wait_done("pshm")
+        lg = {n: open(os.path.join(t[n]["attempts"][-1]["dir"], "step.log")).read() for n in t}
+        m = re.search(r"-o bluestore_block_size = (\d+)", lg["capped"])
+        free = shutil.disk_usage(os.path.join(work, "clusters-ram")).free
+        # the toy cluster has one OSD (its bin/ceph says 1 up)
+        roomy = free * 0.8 - (2 << 30) >= 100 << 30    # the default 100G fits: nothing to cap
+        check((m is None) if roomy else (m is not None and int(m.group(1)) <= free),
+              f"the OSD's block file is capped to fit the RAM dir's {free >> 30} GiB free ({m.group(0) if m else 'no cap'})")
+        check(roomy or "RAM dir" in lg["capped"], "the step log says why")
+        check(len(re.findall(r"bluestore_block_size", lg["own"].split("toy vstart:")[-1].splitlines()[0])) == 1,
+              "a plan's own bluestore_block_size is kept, not capped")
+        check(not re.search(r"-o bluestore_block_size = \d+", lg["ondisk"]), "disk: true is not capped")
+        cq("submit", "-", inp="name: pbench\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              "  big: {kind: vstart, build: b, workloads: [{type: shell, cmd: 'bin/rados -p rbd bench 20 write'}]}\n"
+                              "  small: {kind: vstart, build: b, workloads: [{type: shell, cmd: 'bin/rados -p rbd bench 20 write -b 4096'}]}\n"
+                              "  bounded: {kind: vstart, build: b, commands: ['true'], workloads: [{type: shell, cmd: 'bin/rados -p rbd bench 20 write --max-objects 100'}]}\n"
+                              "  disk: {kind: vstart, build: b, disk: true, workloads: [{type: shell, cmd: 'bin/rados -p rbd bench 20 write'}]}\n")
+        q = next((q["text"] for q in plan("pbench")["review"]["questions"] if q["id"] == "rados-bench-ram"), "")
+        check("big" in q and not re.search(r"\b(small|bounded|disk)\b", q),
+              f"the review asks about a RAM-dir rados bench write without -b or --max-objects ({q[:160]!r})")
+        cq("cancel", "pbench")
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)
