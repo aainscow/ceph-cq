@@ -734,6 +734,28 @@ tests:
                                f"builds: {{b: {{tree: toy, ref: fix}}}}\ntests: {{x: {bad}}}\n", capture_output=True,
                                text=True, env=ENV)
             check(r.returncode != 0 and "valgrind" in r.stderr, f"refused: {bad[:70]} ({r.stderr.strip()[-90:]})")
+        print("a cancelled vstart test leaves no cluster dir in the RAM dir (msg 324: 3 x 21G block files in /dev/shm)")
+        cq("submit", "-", inp="name: pcancel\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: fix}}\ntests:\n"
+                              "  c: {kind: vstart, build: b, osds: 1, mdss: 1, retries: 0, workloads: [{type: shell, cmd: 'sleep 120'}]}\n")
+        cd = None
+        for _ in range(120):
+            a = (plan("pcancel")["tests"][0]["attempts"] or [{}])[-1]
+            if a.get("status") == "running" and os.path.isdir(os.path.join(work, "clusters-ram", str(os.getuid()), f"a{a['id']}")):
+                cd = os.path.join(work, "clusters-ram", str(os.getuid()), f"a{a['id']}")
+                break
+            time.sleep(1)
+        check(cd is not None, "the vstart test is running, with its cluster dir in the RAM dir")
+        if cd:
+            time.sleep(2)
+            cq("cancel", "pcancel")
+            for _ in range(60):
+                if plan("pcancel")["tests"][0]["status"] != "running":
+                    break
+                time.sleep(1)
+            time.sleep(2)
+            left = subprocess.run(["pgrep", "-f", f"ceph-(osd|md[s]) -i . -c {cd}/"], capture_output=True, text=True).stdout
+            check(not os.path.exists(cd) and not left.strip(),
+                  f"after cq cancel, the cluster dir is gone and its daemons stopped ({os.listdir(cd) if os.path.exists(cd) else 'gone'}, {left.split()})")
         print("a cleanup keeps a build that a waiting test of another plan needs")
         share = "review: {skip: dev}\nbuilds: {b: {tree: toy, ref: share}}\ntests: {x: {kind: shell, build: b, cmd: 'true'}}\n"
         cq("submit", "-", inp="name: pshA\n" + share)
