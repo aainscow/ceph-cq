@@ -818,7 +818,7 @@ tests:
                               "  bounded: {kind: vstart, build: b, commands: ['true'], workloads: [{type: shell, cmd: 'bin/rados -p rbd bench 20 write --max-objects 100'}]}\n"
                               "  disk: {kind: vstart, build: b, disk: true, workloads: [{type: shell, cmd: 'bin/rados -p rbd bench 20 write'}]}\n")
         q = next((q["text"] for q in plan("pbench")["review"]["questions"] if q["id"] == "rados-bench-ram"), "")
-        check("big" in q and not re.search(r"\b(small|bounded|disk)\b", q),
+        check(q.split(": ")[0] == "big",      # the question starts with the tests it is about
               f"the review asks about a RAM-dir rados bench write without -b or --max-objects ({q[:160]!r})")
         cq("cancel", "pbench")
         print("a cleanup keeps a build that a waiting test of another plan needs")

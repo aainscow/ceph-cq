@@ -129,3 +129,8 @@ primer's valgrind entry before checking a suppression or a leak fix.
 On a host whose libc starts setenv/putenv/clearenv with a breakpoint, every daemon under valgrind dies with SIGTRAP
 at start; the summary now says so, and `valgrind_env_shim: true` on the vstart test works around it (the summary
 then says the run differs from QA).
+
+## 2026-12-18 00:30 primer: RAM-dir clusters fit their RAM dir
+A vstart cluster in the RAM dir gets its OSD block files capped to the RAM dir's free space (a bench that writes
+more makes the cluster full, instead of every OSD aborting), and the plan review asks about `rados bench ... write`
+without `-b` or `--max-objects` there.

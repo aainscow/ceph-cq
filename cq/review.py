@@ -31,6 +31,20 @@ def roles(spec):
     return base & set(builds), under & set(builds)
 
 
+def shell_cmds(t):
+    """A vstart test's shell commands: its commands and its shell workloads' cmd."""
+    cmds = [c for c in t.get("commands") or [] if isinstance(c, str)]
+    return cmds + [w["cmd"] for w in t.get("workloads") or [] if isinstance(w, dict) and isinstance(w.get("cmd"), str)]
+
+
+def unbounded_bench(cmd):
+    """A rados bench write with neither a block size nor an object limit."""
+    for m in re.finditer(r"\brados\b[^;&|\n]*?\bbench\b[^;&|\n]*?\bwrite\b[^;&|\n]*", cmd):
+        if not re.search(r"(^|\s)(-b|--block-size|-O|--object-size|--max-objects)(\s|=|$)", m.group(0)):
+            return True
+    return False
+
+
 def questions(spec, resolved, repo_of):
     """resolved: build name -> (tree, sha); repo_of(tree) -> git repo. Returns [{id, text}]."""
     qs = []
@@ -53,6 +67,14 @@ def questions(spec, resolved, repo_of):
         if bare:
             qs.append({"id": "compare", "text": f"These tests have no compare_with: {', '.join(bare[:12])}. If one "
                        "fails, how will you know it isn't pre-existing?"})
+    bench = sorted(n for n, t in tests.items() if t.get("kind") == "vstart" and not t.get("disk")
+                   and any(unbounded_bench(c) for c in shell_cmds(t)))
+    if bench:
+        qs.append({"id": "rados-bench-ram", "text": f"{', '.join(bench[:12])}: `rados bench ... write` with no -b or "
+                   "--max-objects writes 4 MiB objects as fast as it can, into a cluster in the host's RAM dir (one "
+                   "wrote 21 GB per OSD in 14 s and filled /dev/shm). cq caps each OSD's block file to fit, so the "
+                   "cluster goes full and the bench stalls. Add -b 4096 or --max-objects N, or disk: true, or say "
+                   "why not."})
     # what the branch changes, against base
     changed, commits = [], ""
     if len(base) == 1 and under:

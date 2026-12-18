@@ -821,6 +821,38 @@ def valgrind_row(st, vg, t):
             "log_from": len(st.text()), "failure": "\n".join(lines)[:15000]}
 
 
+# A RAM-dir cluster's OSD block files are sparse (bluestore_block_size, 100G by default) and grow as the cluster is
+# written: a 4 MiB rados bench grew three to 21G each in 14 s, filled /dev/shm, and every OSD aborted on a short aio
+# write (msg 324). Capped to fit, the cluster goes full instead. Per OSD: block.db/block.wal files, logs.
+BLOCK_DEFAULT = 100 << 30       # bluestore_block_size's default
+BLOCK_OVERHEAD = 2 << 30
+BLOCK_MIN = 1 << 30
+BLOCK_SHARE = 0.8               # of the RAM dir's free space, for this cluster's block files
+
+
+def block_size_cap(st, t, nosd):
+    """['-o', 'bluestore_block_size = N'] for a RAM-dir bluestore cluster that would not fit at the default."""
+    if t.get("disk") or t.get("objectstore") not in (None, "bluestore") or nosd < 1:
+        return []
+    args = [str(a) for a in t.get("vstart_args") or []]
+    if any(a in ("--memstore", "--cyanstore", "--seastore") for a in args):
+        return []
+    if any(re.match(r"\s*bluestore[ _]block[ _]size\s*=", o) for o in t.get("options") or []):
+        return []
+    base = os.path.dirname(vstart_dir(st))
+    free = shutil.disk_usage(base).free
+    per = (int(free * BLOCK_SHARE / nosd) - BLOCK_OVERHEAD) >> 20 << 20
+    if per >= BLOCK_DEFAULT:
+        return []
+    if per < BLOCK_MIN:
+        raise RuntimeError(f"the RAM dir {base} has {free / 2**30:.1f} GiB free, too little for {nosd} OSD block "
+                           "files: use disk: true or fewer OSDs, or set bluestore_block_size in options")
+    st.say(f"bluestore_block_size = {per} ({per / 2**30:.1f} GiB) per OSD: {nosd} OSDs' block files must fit the RAM "
+           f"dir {base} ({free / 2**30:.1f} GiB free); a cluster written past that goes full rather than its OSDs "
+           "aborting. Set bluestore_block_size in options, or disk: true, to choose otherwise.")
+    return ["-o", f"bluestore_block_size = {per}"]
+
+
 def vstart_dir(st):
     s, t = st.s, st.s["test"]
     base = s["cluster_disk_dir"] if t.get("disk") else s["cluster_ram_dir"]
@@ -877,6 +909,7 @@ def do_vstart_body(st):
     vcmd += [str(a) for a in t.get("vstart_args") or []]
     for o in t.get("options") or []:
         vcmd += ["-o", o]
+    vcmd += block_size_cap(st, t, nosd)
     vg = valgrind_config(st, t)
     slow = 1
     if vg:

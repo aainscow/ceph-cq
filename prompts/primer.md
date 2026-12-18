@@ -193,6 +193,10 @@ not. The user reads your answers.
   with a breakpoint (a tracing agent's uprobes), which valgrind executes; the summary says so. Then set
   `valgrind_env_shim: true`: cq preloads its own setenv/putenv/clearenv and adds `--run-libc-freeres=no`, and the
   summary says the run differs from QA (libc's exit-time frees are skipped; still-reachable libc blocks remain).
+- **RAM-dir clusters:** without `disk: true` a vstart cluster lives in the host's RAM dir (/dev/shm), and each
+  OSD's sparse block file grows as the cluster is written. cq caps `bluestore_block_size` so the OSDs fit the RAM
+  dir's free space (the step log says so): a cluster written past that goes full and its writes stall. Give
+  `rados bench ... write` a `-b 4096` or `--max-objects N` there, or use `disk: true`; the plan review asks.
 - **`shell` and `kvm` tests need no build.**
 - **`known_failures`:** at the plan level, `[{test: <regex>, why: ...}]` turns a matching failure into
   `known-fail`. The site has its own list too.
