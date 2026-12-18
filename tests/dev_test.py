@@ -185,7 +185,7 @@ def main():
     site = os.path.join(work, "site.yaml")
     shutil.copytree(os.path.join(REPO, "prompts"), os.path.join(work, "prompts"))
     with open(site, "w") as f:
-        f.write(f"root: {work}/root\nmax_steps: 3\nmax_build_jobs: 4\nmin_free_gb: 1\nccache_dir: {work}/ccache\n"
+        f.write(f"root: {work}/root\nmax_steps: 3\nmax_build_jobs: 4\nmin_free_gb: 1\nbuild_estimate_gb: 1\nccache_dir: {work}/ccache\n"
                 f"port_base: 31000\ncluster_ram_dir: {work}/clusters-ram\nprompts_dir: {work}/prompts\n"
                 f"local_prompts: {work}/local-prompts\ntrees:\n  toy: {{repo: {toy}, toolchain: system, targets: [all], submodules: false}}\n")
     os.makedirs(os.path.join(work, "local-prompts"))
@@ -1068,8 +1068,10 @@ tests:
             broker3.wait(30)
         print("a build starts only if the floor survives it (an rwdi build took the disk from above the floor to 4.7 GB)")
         free_gb = shutil.disk_usage(work).free >> 30
-        with open(site_yaml, "w") as f:         # above the floor now, but not after a build of ~15 GB (no size known)
-            f.write(conf.replace("min_free_gb: 1\n", f"min_free_gb: {max(free_gb - 3, 1)}\n"))
+        # above the floor now, but not after a build of ~15 GB (options cq has no size for: the site's estimate)
+        with open(site_yaml, "w") as f:
+            f.write(conf.replace("min_free_gb: 1\n", f"min_free_gb: {max(free_gb - 3, 1)}\n")
+                    .replace("build_estimate_gb: 1\n", "build_estimate_gb: 15\n"))
         sh("git checkout -q -b floor2 fix && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m floor2 && "
            "git checkout -q main", cwd=toy)
         broker3 = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
@@ -1080,7 +1082,7 @@ tests:
                     break
                 time.sleep(0.25)
             subprocess.run([*CQ, "--name", "cq dev test 2", "submit", "-"], capture_output=True, text=True, env=ENV,
-                           input="name: pfloor2\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: floor2}}\n"
+                           input="name: pfloor2\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: floor2, cmake_args: [-DFLOOR2=1]}}\n"
                                  "tests: {x: {kind: shell, build: b, cmd: 'true'}}\n")
             time.sleep(8)
             p = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "show", "pfloor2"],

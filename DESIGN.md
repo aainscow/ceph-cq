@@ -161,6 +161,9 @@ Disk on a shared build host fills from everyone's builds and logs (v1: 1-2 GB pe
   no dependents (oldest first), then unheld logs of passed attempts, then unheld logs of failed attempts
   (oldest first). It never deletes held items or anything a running step uses. Each deletion is an event
   with the owner's name, so a chat that loses logs can see why.
+- **Builds and the floor:** a build starts only if free space minus its expected size (the last build of the
+  same tree, flavour and options, measured when it finished; else `build_estimate_gb`, 15 GB) minus that of the builds
+  running stays at or above the floor. While one waits, automatic cleanup works to the floor plus that size.
 - **Kept regardless:** the per-attempt summary (status, counts, failure summary §6.1, base verdict) stays in
   the database when logs are deleted, so a plan's history survives cleanup.
 

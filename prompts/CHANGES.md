@@ -134,3 +134,8 @@ then says the run differs from QA).
 A vstart cluster in the RAM dir gets its OSD block files capped to the RAM dir's free space (a bench that writes
 more makes the cluster full, instead of every OSD aborting), and the plan review asks about `rados bench ... write`
 without `-b` or `--max-objects` there.
+
+## 2026-12-18 02:30 primer: builds wait for room above the floor
+A new build now waits unless the disk stays above the floor once it has written what its tree's last build took
+(about 15 GB for a tree cq hasn't built); `cq top` says how much it needs. Expect builds to wait more when the
+disk is under ~30 GB free.

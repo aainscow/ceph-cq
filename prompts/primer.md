@@ -241,8 +241,9 @@ More in `cq guide debug`.
   still need: `cq hold <plan> [<test>] --for 3d --why "..."`. Clean up after yourself:
   `cq clean logs --plan <plan>`.
 - **Why a test waits:** `cq top` shows it in the queue. An `alone` test stops everything, builds included,
-  while it runs and while it waits for the host to empty, so use it only when timing needs it. Below the disk
-  floor, new builds wait.
+  while it runs and while it waits for the host to empty, so use it only when timing needs it. A new build
+  waits unless the disk stays above the floor after it has written what its tree's last build took (~15 GB for
+  a tree cq hasn't built), counting the builds already running; cq cleans what no test needs to make room.
 - **Packages:** `cq pkg install dnf:<name> pip:<name> --why "..."` installs host packages. Every install is
   shown to all users.
 - **Improve these guides:** if a guide was wrong, or missing something you needed, tell the user. Better

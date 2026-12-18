@@ -58,7 +58,8 @@ class DB:
         for table, col, decl in (("attempts", "unit", "TEXT"), ("builds", "unit", "TEXT"), ("builds", "opts", "TEXT"),
                                  ("tests", "stage", "INTEGER DEFAULT 0"), ("tests", "cond", "TEXT"),
                                  ("tests", "hist_from", "INTEGER DEFAULT 1"), ("plans", "review", "TEXT"), ("clients", "role", "TEXT"),
-                                 ("clients", "seen", "TEXT"), ("clients", "news_seen", "REAL DEFAULT 0")):
+                                 ("clients", "seen", "TEXT"), ("clients", "news_seen", "REAL DEFAULT 0"),
+                                 ("builds", "size_gb", "REAL")):
             cols = [r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")]
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")

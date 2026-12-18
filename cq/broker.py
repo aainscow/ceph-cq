@@ -1211,6 +1211,33 @@ class Broker:
 
     last_wake_scan = 0
     last_floor_warn = 0
+    floor_need = 0              # GB a build waiting on the floor needs on top of it (auto_clean cleans for that too)
+
+    def build_estimate(self, b):
+        """GB a new build of b's tree may write: the size of the last one of the same tree, flavour and options
+        (other options can differ by GBs: debug info), else the site's build_estimate_gb."""
+        r = self.db.one("SELECT size_gb FROM builds WHERE tree=? AND flavour=? AND COALESCE(opts,'')=? AND size_gb>0 "
+                        "ORDER BY built DESC LIMIT 1", b["tree"], b["flavour"], b.get("opts") or "")
+        return float(r["size_gb"]) if r else float(self.site["build_estimate_gb"])
+
+    def floor_room(self, b):
+        """(fits, free GB, this build's GB, GB held for running builds): a build starts only if the disk stays above
+        the floor once it and the builds already running have written what they may write."""
+        free = shutil.disk_usage(self.site.disk_path).free / 2**30
+        est = self.build_estimate(b)
+        held = 0.0
+        for key, r in self.running.items():
+            if r["kind"] == "build" and key[1] != b["id"]:
+                rb = self.db.one("SELECT * FROM builds WHERE id=?", key[1])
+                if rb and not (self.site.trees.get(rb["tree"]) or {}).get("kernel"):
+                    held += self.build_estimate(rb)
+        return free - est - held >= self.site["min_free_gb"], free, est, held
+
+    def floor_text(self, b):
+        _, free, est, held = self.floor_room(b)
+        return (f"not enough disk for build {b['name']}: {free:.0f} GB free, it needs ~{est:.0f} GB"
+                + (f" and running builds ~{held:.0f} GB" if held else "") + f" above the {self.site['min_free_gb']} GB "
+                "floor; it starts when cq has cleaned what no test needs, or someone frees space")
 
     def wake_chats(self):
         """Best effort, like v1's wake: a chat with a message unread for a minute gets a nudge in its Claude Code
@@ -1487,10 +1514,7 @@ class Broker:
                     ("b", b["id"]) not in self.running:          # a superseded build still stopping
                 started = self.start_build(b)
                 if started == "floor":
-                    free = shutil.disk_usage(self.site.disk_path).free / 2**30
-                    self.set_waiting(a, f"the disk is below the floor ({free:.0f} GB free, floor "
-                                        f"{self.site['min_free_gb']} GB): build {b['name']} starts when cq has cleaned "
-                                        f"what no test needs, or someone frees space")
+                    self.set_waiting(a, self.floor_text(b))
                     return
                 if a["summary"] and a["summary"].startswith("waiting:"):
                     self.db.x("UPDATE attempts SET summary=NULL WHERE id=?", a["id"])
@@ -1512,10 +1536,7 @@ class Broker:
                         ("b", sb["id"]) not in self.running:
                     started = self.start_build(sb)
                     if started == "floor":
-                        free = shutil.disk_usage(self.site.disk_path).free / 2**30
-                        self.set_waiting(a, f"the disk is below the floor ({free:.0f} GB free, floor "
-                                            f"{self.site['min_free_gb']} GB): build {sb['name']} starts when cq has "
-                                            f"cleaned what no test needs, or someone frees space")
+                        self.set_waiting(a, self.floor_text(sb))
                     elif started:
                         per_uid[sb["uid"]] = per_uid.get(sb["uid"], 0) + 1
                 return
@@ -1739,8 +1760,11 @@ class Broker:
             path = tree["external_build"]
             top = None
         else:
-            # a build takes GBs: below the floor (after auto_clean has done what it can) it waits
-            if shutil.disk_usage(self.site.disk_path).free < self.site["min_free_gb"] * 2**30:
+            # a build takes GBs: it waits unless the disk stays above the floor once it (and the builds running)
+            # have written theirs (after auto_clean has done what it can). Starting at the floor let one end at 4.7 GB.
+            fits, _, est, held = self.floor_room(b)
+            if not fits:
+                self.floor_need = max(self.floor_need, est + held)
                 return "floor"
             base = self.site.shared_builds_dir() if b["shared"] else self.site.builds_dir(b["uid"])
             top = os.path.join(base, build_dir_name(b))
@@ -2013,6 +2037,13 @@ class Broker:
         path = res.get("path") or b["path"]
         self.db.x("UPDATE builds SET status=?, path=?, built=?, summary=? WHERE id=?",
                   "ready" if ok else "failed", path, now(), res.get("summary"), bid)
+        tree = self.site.trees.get(b["tree"]) or {}
+        if ok and path and path.rstrip("/").endswith("src/build") and not tree.get("kernel") \
+                and not tree.get("external_build"):
+            # what the build wrote, for the next one's floor check (in a thread: a walk of a big build takes seconds)
+            top = os.path.dirname(os.path.dirname(path.rstrip("/")))
+            threading.Thread(target=lambda: self.db.x("UPDATE builds SET size_gb=? WHERE id=?",
+                                                      disk_blocks(top) / 2**30, bid), daemon=True).start()
         self.db.event("build", f"build {b['name']} {'ready' if ok else 'FAILED'}: {res.get('summary')}",
                       uid=b["uid"], plan_id=b["plan_id"])
 
@@ -2253,8 +2284,10 @@ class Broker:
                       plan_id=it.get("plan_id"))
 
     def auto_clean(self):
+        # the floor, plus what a build waiting on it needs (dispatch sets that again each pass while one waits)
+        need, self.floor_need = self.floor_need, 0
         floor = self.site["min_free_gb"] * 2**30
-        if shutil.disk_usage(self.site.disk_path).free >= floor:
+        if shutil.disk_usage(self.site.disk_path).free >= floor + need * 2**30:
             return
         # what a chat may still be reading goes last, or not at all: failure logs younger than floor_keep_failed_h
         # and every log of a plan still active (2026-11-26: a failure's logs went minutes after it failed)
@@ -2272,7 +2305,7 @@ class Broker:
             [it for it in self.cleanable_logs({"status": "passed"}) if it["id"] not in active] + \
             [it for it in self.cleanable_logs({}) if it["id"] not in active and it["id"] in old_enough]
         for it in order:
-            if shutil.disk_usage(self.site.disk_path).free >= floor * 1.2:
+            if shutil.disk_usage(self.site.disk_path).free >= floor * 1.2 + need * 2**30:
                 return
             self.delete_item(it, by="cq (disk below the floor)")
         if shutil.disk_usage(self.site.disk_path).free < floor and now() - self.last_floor_warn > 3600:
@@ -2287,6 +2320,18 @@ def mtime(path):
         return os.stat(path).st_mtime
     except OSError:
         return now()
+
+
+def disk_blocks(path):
+    """Bytes the files under path take on disk (sparse files and holes count as they are)."""
+    tot = 0
+    for dp, _, fs in os.walk(path):
+        for f in fs:
+            try:
+                tot += os.lstat(os.path.join(dp, f)).st_blocks * 512
+            except OSError:
+                pass
+    return tot
 
 
 def du(path):
