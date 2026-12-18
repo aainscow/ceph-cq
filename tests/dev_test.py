@@ -1066,6 +1066,36 @@ tests:
         finally:
             broker3.terminate()
             broker3.wait(30)
+        print("a build starts only if the floor survives it (an rwdi build took the disk from above the floor to 4.7 GB)")
+        free_gb = shutil.disk_usage(work).free >> 30
+        with open(site_yaml, "w") as f:         # above the floor now, but not after a build of ~15 GB (no size known)
+            f.write(conf.replace("min_free_gb: 1\n", f"min_free_gb: {max(free_gb - 3, 1)}\n"))
+        sh("git checkout -q -b floor2 fix && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m floor2 && "
+           "git checkout -q main", cwd=toy)
+        broker3 = subprocess.Popen([sys.executable, os.path.join(REPO, "bin", "cq-broker")], env=ENV,
+                                   stdout=open(os.path.join(work, "broker3b.log"), "w"), stderr=subprocess.STDOUT)
+        try:
+            for _ in range(120):
+                if subprocess.run([*CQ, "--name", "cq dev test 2", "chats"], capture_output=True, env=ENV).returncode == 0:
+                    break
+                time.sleep(0.25)
+            subprocess.run([*CQ, "--name", "cq dev test 2", "submit", "-"], capture_output=True, text=True, env=ENV,
+                           input="name: pfloor2\nreview: {skip: dev}\nbuilds: {b: {tree: toy, ref: floor2}}\n"
+                                 "tests: {x: {kind: shell, build: b, cmd: 'true'}}\n")
+            time.sleep(8)
+            p = json.loads(subprocess.run([*CQ, "--name", "cq dev test 2", "--json", "show", "pfloor2"],
+                                          capture_output=True, text=True, env=ENV).stdout)["plan"]
+            top = subprocess.run([*CQ, "--name", "cq dev test 2", "top", "--once"], capture_output=True, text=True,
+                                 env=ENV).stdout
+            row = [l for l in top.splitlines() if "pfloor2/x" in l and " shell " in l]
+            st = p["tests"][0]["status"]
+            check(free_gb - 3 > 1 and st == "queued" and row and "needs" in row[0],
+                  f"with {free_gb} GB free and the floor at {free_gb - 3} GB, a build that may take ~15 GB waits, and "
+                  f"the queue says why (test {st}, {row})")
+            subprocess.run([*CQ, "--name", "cq dev test 2", "cancel", "pfloor2"], capture_output=True, env=ENV)
+        finally:
+            broker3.terminate()
+            broker3.wait(30)
         print("after a reboot, steps the shutdown killed run again")
         with open(site_yaml, "w") as f:
             f.write(conf)                       # the normal floor again
